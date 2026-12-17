@@ -88,6 +88,23 @@ pub enum ControlMessage {
         code: u16,
         message: String,
     },
+    AudioControl {
+        target: AudioOutputTarget,
+    },
+}
+
+/// Where audio should be played during a screen-casting session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioOutputTarget {
+    /// Play audio only on the receiver (TV/projector), mute sender.
+    #[default]
+    ReceiverOnly,
+    /// Play audio only on the sender (laptop/phone), do not stream audio.
+    SenderOnly,
+    /// Play audio on both sender and receiver.
+    Both,
+    /// Mute audio on both sender and receiver.
+    Muted,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,6 +169,7 @@ fn kind(message: &ControlMessage) -> u8 {
         ControlMessage::NetworkFeedback { .. } => 12,
         ControlMessage::InputEvent(_) => 13,
         ControlMessage::Error { .. } => 14,
+        ControlMessage::AudioControl { .. } => 15,
     }
 }
 
@@ -161,7 +179,7 @@ fn invalid_frame() -> crate::error::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlFrame, ControlMessage, SecurityMode, CONTROL_MAGIC};
+    use super::{AudioOutputTarget, ControlFrame, ControlMessage, SecurityMode, CONTROL_MAGIC};
 
     fn sample_message() -> ControlMessage {
         ControlMessage::Ping {
@@ -196,6 +214,20 @@ mod tests {
         };
         let frame = ControlFrame::encode(&message).unwrap();
         assert_eq!(ControlFrame::decode(&frame).unwrap(), message);
+    }
+
+    #[test]
+    fn audio_control_round_trip() {
+        for target in [
+            AudioOutputTarget::ReceiverOnly,
+            AudioOutputTarget::SenderOnly,
+            AudioOutputTarget::Both,
+            AudioOutputTarget::Muted,
+        ] {
+            let msg = ControlMessage::AudioControl { target };
+            let frame = ControlFrame::encode(&msg).unwrap();
+            assert_eq!(ControlFrame::decode(&frame).unwrap(), msg);
+        }
     }
 
     #[test]
