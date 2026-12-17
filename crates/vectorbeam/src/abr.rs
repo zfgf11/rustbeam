@@ -12,8 +12,8 @@ impl Default for BitrateConfig {
     fn default() -> Self {
         Self {
             min_kbps: 2_000,
-            max_kbps: 100_000,
-            initial_kbps: 25_000,
+            max_kbps: 120_000,
+            initial_kbps: 50_000,
             target_fps: 60,
             idle_fps: 5,
         }
@@ -107,7 +107,7 @@ mod tests {
 
         let targets = controller.on_network_feedback(20_000, 60_000, 1_000);
 
-        assert_eq!(targets.bitrate_kbps, 18_750);
+        assert_eq!(targets.bitrate_kbps, 37_500);
         assert_eq!(targets.parity_shards, 3);
     }
 
@@ -118,7 +118,7 @@ mod tests {
 
         let targets = controller.on_network_feedback(10_000, 0, 500);
 
-        assert_eq!(targets.bitrate_kbps, 19_750);
+        assert_eq!(targets.bitrate_kbps, 38_500);
         assert_eq!(targets.parity_shards, 1);
     }
 
