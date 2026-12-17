@@ -7,8 +7,8 @@ repository.workspace = true
 description = "Async TCP/UDP transport and CLI test tools for VectorBeam."
 
 [dependencies]
-vectorbeam = { path = "../vectorbeam" }
-vectorbeam-media = { path = "../vectorbeam-media" }
+vectorbeam = { version = "0.1.0", path = "../vectorbeam" }
+vectorbeam-media = { version = "0.1.0", path = "../vectorbeam-media" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
