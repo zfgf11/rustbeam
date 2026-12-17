@@ -21,16 +21,19 @@ pub enum ControlMessage {
         sender_name: String,
         sender_eph_pub: [u8; 32],
         sender_identity_pub: [u8; 32],
+        security_mode: crate::crypto::SecurityMode,
     },
     PairChallenge {
         receiver_id: String,
         receiver_eph_pub: [u8; 32],
         receiver_identity_pub: [u8; 32],
         salt: [u8; 16],
+        pq_encap_key: Option<Vec<u8>>,
         signature: Vec<u8>,
     },
     PairVerify {
         hmac_tag: [u8; 32],
+        pq_ciphertext: Option<Vec<u8>>,
         signature: Vec<u8>,
     },
     PairAck {

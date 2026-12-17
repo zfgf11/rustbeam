@@ -1,0 +1,12 @@
+[package]
+name = "vectorbeam-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Synthetic media capture and codec adapters for VectorBeam."
+
+[dependencies]
+vectorbeam = { path = "../vectorbeam" }
+thiserror = "2"
