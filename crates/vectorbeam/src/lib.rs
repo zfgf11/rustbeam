@@ -19,9 +19,7 @@ pub mod pairing;
 pub mod sync;
 
 pub use abr::{BitrateConfig, BitrateController, StreamTargets};
-pub use control::{
-    AudioOutputTarget, ControlFrame, ControlMessage, InputEventKind, CONTROL_MAGIC,
-};
+pub use control::{AudioOutputTarget, ControlFrame, ControlMessage, InputEventKind, CONTROL_MAGIC};
 pub use crypto::{PacketCipher, SecurityMode, SessionKeys};
 pub use discovery::{
     AudioCodec, ChromaSubsampling, DeviceInfo, DeviceRole, DisplayCapabilities, VideoCodec,
