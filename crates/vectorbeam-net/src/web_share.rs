@@ -254,9 +254,10 @@ const PLAYER_HTML: &str = r#"<!doctype html>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>VectorBeam Browser Receiver</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; color: #f5f7fa; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
+  html, body { margin: 0; height: 100%; background: #000; color: #f5f7fa; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
   #stage { position: fixed; inset: 0; width: 100dvw; height: 100dvh; display: flex; align-items: center; justify-content: center; }
   canvas { max-width: 100dvw; max-height: 100dvh; width: auto; height: auto; object-fit: contain; background: #000; }
+  #fsVideo { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   #gate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #090d14; }
   .card { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 18px; padding: 28px 32px; width: 320px; text-align: center; }
   h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
@@ -270,6 +271,7 @@ const PLAYER_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <div id="stage"><canvas id="screen"></canvas></div>
+<video id="fsVideo" playsinline muted></video>
 <div id="hud"><span id="stats">Connecting…</span><button id="fsBtn">Fullscreen</button></div>
 <div id="gate">
   <div class="card">
@@ -289,9 +291,11 @@ const PLAYER_HTML: &str = r#"<!doctype html>
   const hud = document.getElementById('hud');
   const statsEl = document.getElementById('stats');
   const canvas = document.getElementById('screen');
+  const fsVideo = document.getElementById('fsVideo');
   const ctx = canvas.getContext('2d');
   const fsBtn = document.getElementById('fsBtn');
   let immersive = false;
+  let fsStream = null;
   fsBtn.onclick = () => {
     const docEl = document.documentElement;
     if (document.fullscreenElement || document.webkitFullscreenElement) {
@@ -303,13 +307,26 @@ const PLAYER_HTML: &str = r#"<!doctype html>
       Promise.resolve(req.call(docEl)).catch(() => {
         immersive = !immersive;
         hud.style.display = immersive ? 'none' : 'flex';
-        window.scrollTo(0, 1);
       });
-    } else {
-      immersive = !immersive;
-      hud.style.display = immersive ? 'none' : 'flex';
-      window.scrollTo(0, 1);
+      return;
     }
+    if (typeof fsVideo.webkitEnterFullscreen === 'function' && typeof canvas.captureStream === 'function') {
+      try {
+        if (!fsStream) {
+          fsStream = canvas.captureStream(60);
+          fsVideo.srcObject = fsStream;
+        }
+        Promise.resolve(fsVideo.play()).then(() => {
+          fsVideo.webkitEnterFullscreen();
+        }).catch(() => {
+          immersive = !immersive;
+          hud.style.display = immersive ? 'none' : 'flex';
+        });
+        return;
+      } catch {}
+    }
+    immersive = !immersive;
+    hud.style.display = immersive ? 'none' : 'flex';
   };
   canvas.addEventListener('click', () => {
     if (immersive) {
@@ -374,11 +391,13 @@ const PLAYER_HTML: &str = r#"<!doctype html>
       seenKey = true;
       const view = new DataView(buf.buffer, buf.byteOffset, 9);
       const ts = Number(view.getBigUint64(1, false));
-      decoder.decode(new EncodedVideoChunk({
-        type: isKey ? 'key' : 'delta',
-        timestamp: ts,
-        data: buf.subarray(9),
-      }));
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: ts,
+          data: buf.subarray(9),
+        }));
+      } catch (e) { console.error(e); }
     };
   }
 
