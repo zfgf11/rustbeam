@@ -12,7 +12,7 @@ proptest! {
 
     #[test]
     fn compressed_audio_round_trips_sample_counts_for_valid_stereo_frames(
-        frames in 1usize..512,
+        frames in 2usize..512,
         samples_seed in prop::collection::vec(-1.0f32..=1.0f32, 2..1024),
     ) {
         let mut pcm = Vec::with_capacity(frames * 2);

@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Async TCP/UDP transport and CLI test tools for VectorBeam."
+readme = "README.md"
 
 [dependencies]
-vectorbeam = { version = "0.1.1", path = "../vectorbeam" }
-vectorbeam-media = { version = "0.1.1", path = "../vectorbeam-media" }
+vectorbeam = { version = "0.1.2", path = "../vectorbeam" }
+vectorbeam-media = { version = "0.1.2", path = "../vectorbeam-media" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
