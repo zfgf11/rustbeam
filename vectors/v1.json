@@ -1,0 +1,11 @@
+{
+  "protocol_version": 1,
+  "description": "VectorBeam v1 wire-format conformance test vectors",
+  "control_ping_hex": "5642010a000000040a2ae807",
+  "control_audio_target_hex": "5642010f000000020f00",
+  "media_header_hex": "564d09000000000700000000000f424000000002000104b0",
+  "encrypted_payload_key_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "encrypted_payload_plaintext_utf8": "vectorbeam-v1-test-payload",
+  "encrypted_payload_hex": "a8f243699eda6208324636b6535e971518cafcd1ce5b3539eaaac108b44c02b4fd3f2957e47fc8b6dbdc",
+  "pairing_uri": "vb://pair?v=1&h=192.168.1.42&p=4242&id=living-room-tv&pin=123456&pk=ERERERERERERERERERERERERERERERERERERERERERE"
+}
