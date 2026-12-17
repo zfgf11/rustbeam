@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,7 +14,6 @@ pub struct WebShareServer {
     url: String,
     pin: String,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
-    last_keyframe: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
     task: JoinHandle<()>,
 }
 
@@ -34,9 +33,7 @@ impl WebShareServer {
         let url = format!("http://{host}:{actual_port}");
         let pin = pin.into();
         let (tx, _) = broadcast::channel::<Arc<Vec<u8>>>(256);
-        let last_keyframe: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::new(Mutex::new(None));
         let server_tx = tx.clone();
-        let server_kf = Arc::clone(&last_keyframe);
         let server_pin = pin.clone();
 
         let task = tokio::spawn(async move {
@@ -45,21 +42,14 @@ impl WebShareServer {
                     break;
                 };
                 let conn_tx = server_tx.clone();
-                let conn_kf = Arc::clone(&server_kf);
                 let conn_pin = server_pin.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, conn_tx, conn_kf, &conn_pin).await;
+                    let _ = handle_connection(stream, conn_tx, &conn_pin).await;
                 });
             }
         });
 
-        Ok(Self {
-            url,
-            pin,
-            tx,
-            last_keyframe,
-            task,
-        })
+        Ok(Self { url, pin, tx, task })
     }
 
     pub fn url(&self) -> &str {
@@ -72,25 +62,14 @@ impl WebShareServer {
 
     /// Broadcasts an H.264 Annex-B frame (`[flags:1][timestamp_us:8 BE][payload]`) to connected browsers.
     pub fn push_video_frame(&self, data: &[u8], timestamp_us: u64, keyframe: bool) {
-        if data.is_empty() {
-            return;
-        }
-        if !keyframe && self.tx.receiver_count() == 0 {
+        if data.is_empty() || self.tx.receiver_count() == 0 {
             return;
         }
         let mut packet = Vec::with_capacity(9 + data.len());
         packet.push(u8::from(keyframe));
         packet.extend_from_slice(&timestamp_us.to_be_bytes());
         packet.extend_from_slice(data);
-        let arc_packet = Arc::new(packet);
-        if keyframe {
-            if let Ok(mut guard) = self.last_keyframe.lock() {
-                *guard = Some(Arc::clone(&arc_packet));
-            }
-        }
-        if self.tx.receiver_count() > 0 {
-            let _ = self.tx.send(arc_packet);
-        }
+        let _ = self.tx.send(Arc::new(packet));
     }
 
     /// Broadcasts 48 kHz stereo Float32 LE PCM (`[2u8][timestamp_us:8 BE][pcm]`) to connected browsers.
@@ -115,7 +94,6 @@ impl Drop for WebShareServer {
 async fn handle_connection(
     mut stream: TcpStream,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
-    last_keyframe: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
     expected_pin: &str,
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; 8192];
@@ -162,12 +140,6 @@ async fn handle_connection(
         stream.write_all(handshake.as_bytes()).await?;
 
         let mut rx = tx.subscribe();
-        let initial_kf = last_keyframe.lock().ok().and_then(|g| g.clone());
-        if let Some(kf) = initial_kf {
-            if write_ws_binary(&mut stream, &kf).await.is_err() {
-                return Ok(());
-            }
-        }
         loop {
             match rx.recv().await {
                 Ok(frame) => {
@@ -419,25 +391,34 @@ const PLAYER_HTML: &str = r#"<!doctype html>
     const ws = new WebSocket(`${proto}://${location.host}/ws?pin=${pin}`);
     ws.binaryType = 'arraybuffer';
 
-    decoder = new VideoDecoder({
-      output(frame) {
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
+    function configureDecoder() {
+      try { decoder?.close(); } catch {}
+      seenKey = false;
+      decoder = new VideoDecoder({
+        output(frame) {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0);
+          frame.close();
+          frames++;
+          const now = performance.now();
+          if (now - lastTick >= 1000) {
+            statsEl.textContent = `${Math.round((frames * 1000) / (now - lastTick))} FPS · Browser Live`;
+            frames = 0;
+            lastTick = now;
+          }
+        },
+        error(e) {
+          console.error(e);
+          statsEl.textContent = 'Recovering video…';
+          setTimeout(configureDecoder, 100);
         }
-        ctx.drawImage(frame, 0, 0);
-        frame.close();
-        frames++;
-        const now = performance.now();
-        if (now - lastTick >= 1000) {
-          statsEl.textContent = `${Math.round((frames * 1000) / (now - lastTick))} FPS · Browser Live`;
-          frames = 0;
-          lastTick = now;
-        }
-      },
-      error(e) { console.error(e); }
-    });
-    decoder.configure({ codec: 'avc1.640033', optimizeForLatency: true });
+      });
+      decoder.configure({ codec: 'avc1.640033', optimizeForLatency: true });
+    }
+    configureDecoder();
 
     ws.onopen = () => {
       gate.style.display = 'none';
@@ -482,6 +463,7 @@ const PLAYER_HTML: &str = r#"<!doctype html>
       }
       const isKey = kind === 1;
       if (!seenKey && !isKey) return;
+      if (!decoder || decoder.state !== 'configured') return;
       seenKey = true;
       const view = new DataView(buf.buffer, buf.byteOffset, 9);
       const ts = Number(view.getBigUint64(1, false));
