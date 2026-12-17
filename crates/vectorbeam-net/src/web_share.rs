@@ -421,7 +421,7 @@ const PLAYER_HTML: &str = r#"<!doctype html>
     ]));
     const tkhd = fullBox('tkhd', 0, 7, new Uint8Array([
       0,0,0,0, 0,0,0,0, ...u32(1), 0,0,0,0, 0,0,0,0,
-      0,0,0,0, 0,0,0,0, 0,0, 0,0,
+      0,0,0,0, 0,0,0,0, 0,0, 0,0, 0,0, 0,0,
       0,1,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
       0,1,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
       64,0,0,0, ...u16(1920), 0,0, ...u16(1080), 0,0
@@ -515,6 +515,7 @@ const PLAYER_HTML: &str = r#"<!doctype html>
         if (mseVideo.buffered.length > 0) {
           const end = mseVideo.buffered.end(mseVideo.buffered.length - 1);
           if (end - mseVideo.currentTime > 0.35) mseVideo.currentTime = end - 0.05;
+          if (mseVideo.paused) mseVideo.play().catch(() => {});
         }
       } catch (e) { console.error(e); }
     }
