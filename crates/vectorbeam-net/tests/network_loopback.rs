@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use vectorbeam::{DeviceIdentity, PairingUri, PinCode, SecurityMode, PROTOCOL_VERSION};
 use vectorbeam_media::{FramePacketizer, FrameReassembler, SyntheticCapturer};
-use vectorbeam_net::{receive_frames, receiver_pair_over_tcp, send_encoded_frame, sender_pair_over_tcp};
-use vectorbeam::{DeviceIdentity, PairingUri, PinCode, PROTOCOL_VERSION, SecurityMode};
+use vectorbeam_net::{
+    receive_frames, receiver_pair_over_tcp, send_encoded_frame, sender_pair_over_tcp,
+};
 
 async fn run_loopback(mode: SecurityMode) {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -25,13 +27,10 @@ async fn run_loopback(mode: SecurityMode) {
 
     let udp_task = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::new();
-        let (frames, stats) = receive_frames(
-            &udp,
-            &mut reassembler,
-            None,
-            12,
-            Duration::from_secs(5),
-        ).await.unwrap();
+        let (frames, stats) =
+            receive_frames(&udp, &mut reassembler, None, 12, Duration::from_secs(5))
+                .await
+                .unwrap();
         (frames, stats)
     });
 
@@ -53,7 +52,9 @@ async fn run_loopback(mode: SecurityMode) {
             "loopback-sender",
             "Loopback Sender",
             mode,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         (keys, paired)
     });
 
@@ -79,7 +80,9 @@ async fn run_loopback(mode: SecurityMode) {
             None,
             Some(10),
             &mut packet_counter,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
     }
 
     let (frames, _stats) = udp_task.await.unwrap();

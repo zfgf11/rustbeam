@@ -38,8 +38,18 @@ impl SyntheticCapturer {
             let value = ((index as u32).wrapping_mul(37).wrapping_add(frame_id * 11) & 0xff) as u8;
             data.push(value);
         }
-        Ok(EncodedFrame { data, keyframe: frame_id == 0 })
+        Ok(EncodedFrame {
+            data,
+            keyframe: frame_id == 0,
+        })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub data: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,5 +58,21 @@ pub struct PassthroughCodec;
 impl PassthroughCodec {
     pub fn encode(&mut self, frame: &EncodedFrame) -> EncodedFrame {
         frame.clone()
+    }
+
+    pub fn decode(
+        &mut self,
+        frame: &EncodedFrame,
+        width: u16,
+        height: u16,
+    ) -> Result<DecodedFrame, MediaError> {
+        if width == 0 || height == 0 {
+            return Err(MediaError::InvalidDimensions);
+        }
+        Ok(DecodedFrame {
+            data: frame.data.clone(),
+            width,
+            height,
+        })
     }
 }
