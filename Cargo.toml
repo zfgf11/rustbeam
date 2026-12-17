@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vectorbeam",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/zfgf11/vectorbeam"
+homepage = "https://vectorbeam.me"

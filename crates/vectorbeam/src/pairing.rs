@@ -1,0 +1,479 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
+use rand::Rng;
+use sha2::{Digest, Sha256};
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
+
+use crate::crypto::SessionKeys;
+use crate::error::{Error, Result};
+
+/// A six-digit, zero-padded pairing PIN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinCode(String);
+
+impl PinCode {
+    /// Generate a uniformly distributed six-digit PIN.
+    pub fn generate() -> Self {
+        let value = rand::thread_rng().gen_range(0..1_000_000_u32);
+        Self(format!("{value:06}"))
+    }
+
+    /// Parse a six-character ASCII numeric PIN.
+    pub fn parse(s: &str) -> Result<Self> {
+        if s.len() != 6 || !s.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::PairingFailed(
+                "PIN must contain exactly six ASCII digits".into(),
+            ));
+        }
+        Ok(Self(s.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Information encoded in a `vb://pair` QR URI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingUri {
+    pub version: u16,
+    pub host: String,
+    pub port: u16,
+    pub receiver_id: String,
+    pub pin: PinCode,
+    pub pubkey: [u8; 32],
+}
+
+impl PairingUri {
+    pub fn encode(&self) -> String {
+        format!(
+            "vb://pair?v={}&h={}&p={}&id={}&pin={}&pk={}",
+            self.version,
+            percent_encode(&self.host),
+            self.port,
+            percent_encode(&self.receiver_id),
+            self.pin.as_str(),
+            URL_SAFE_NO_PAD.encode(self.pubkey),
+        )
+    }
+
+    pub fn parse(uri: &str) -> Result<Self> {
+        let query = uri
+            .strip_prefix("vb://pair?")
+            .ok_or_else(|| Error::InvalidUri("expected vb://pair URI".into()))?;
+        if query.is_empty() || query.contains('#') {
+            return Err(Error::InvalidUri("missing or malformed query".into()));
+        }
+        let mut params = std::collections::HashMap::new();
+        for entry in query.split('&') {
+            let (key, value) = entry
+                .split_once('=')
+                .ok_or_else(|| Error::InvalidUri("malformed query parameter".into()))?;
+            if key.is_empty() || params.insert(key, value).is_some() {
+                return Err(Error::InvalidUri(
+                    "empty or duplicate query parameter".into(),
+                ));
+            }
+        }
+        if params.len() != 6
+            || !["v", "h", "p", "id", "pin", "pk"]
+                .iter()
+                .all(|k| params.contains_key(k))
+        {
+            return Err(Error::InvalidUri(
+                "unexpected or missing query parameters".into(),
+            ));
+        }
+        let version = parse_num::<u16>(params["v"])?;
+        if version != 1 {
+            return Err(Error::InvalidUri("unsupported pairing URI version".into()));
+        }
+        let host = percent_decode(params["h"])?;
+        let receiver_id = percent_decode(params["id"])?;
+        if host.is_empty() || receiver_id.is_empty() {
+            return Err(Error::InvalidUri(
+                "host and receiver id must not be empty".into(),
+            ));
+        }
+        let port = parse_num::<u16>(params["p"])?;
+        if port == 0 {
+            return Err(Error::InvalidUri("port must be non-zero".into()));
+        }
+        let pin = PinCode::parse(params["pin"])
+            .map_err(|_| Error::InvalidUri("invalid pairing PIN".into()))?;
+        let key = URL_SAFE_NO_PAD
+            .decode(params["pk"])
+            .map_err(|_| Error::InvalidUri("invalid public key encoding".into()))?;
+        let pubkey: [u8; 32] = key
+            .try_into()
+            .map_err(|_| Error::InvalidUri("public key must be 32 bytes".into()))?;
+        Ok(Self {
+            version,
+            host,
+            port,
+            receiver_id,
+            pin,
+            pubkey,
+        })
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(value: &str) -> Result<T> {
+    value
+        .parse()
+        .map_err(|_| Error::InvalidUri("invalid numeric parameter".into()))
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut output = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':' | b'[' | b']')
+        {
+            output.push(byte as char);
+        } else {
+            output.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    output
+}
+
+fn percent_decode(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(Error::InvalidUri("incomplete percent escape".into()));
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                .map_err(|_| Error::InvalidUri("invalid percent escape".into()))?;
+            decoded.push(
+                u8::from_str_radix(hex, 16)
+                    .map_err(|_| Error::InvalidUri("invalid percent escape".into()))?,
+            );
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| Error::InvalidUri("URI parameter is not UTF-8".into()))
+}
+
+/// A persistent Ed25519 device identity.
+pub struct DeviceIdentity {
+    signing_key: SigningKey,
+}
+
+impl DeviceIdentity {
+    pub fn generate() -> Self {
+        Self {
+            signing_key: SigningKey::generate(&mut rand::rngs::OsRng),
+        }
+    }
+
+    pub fn from_bytes(secret: [u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&secret),
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    /// A short, URL-safe prefix of the SHA-256 public-key digest.
+    pub fn fingerprint(&self) -> String {
+        URL_SAFE_NO_PAD.encode(&Sha256::digest(self.public_key_bytes())[..12])
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.signing_key.sign(msg).to_bytes().to_vec()
+    }
+
+    pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8]) -> Result<()> {
+        let key = VerifyingKey::from_bytes(pubkey)
+            .map_err(|_| Error::PairingFailed("invalid Ed25519 public key".into()))?;
+        let signature = Signature::from_slice(sig)
+            .map_err(|_| Error::PairingFailed("invalid Ed25519 signature".into()))?;
+        key.verify(msg, &signature)
+            .map_err(|_| Error::PairingFailed("signature verification failed".into()))
+    }
+}
+
+/// A remote device accepted during pairing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+    pub pubkey: [u8; 32],
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SenderStart {
+    pub sender_eph_pub: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiverHello {
+    pub sender_eph_pub: [u8; 32],
+    pub receiver_eph_pub: [u8; 32],
+    pub salt: [u8; 16],
+    pub signature: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SenderFinish {
+    pub signature: Vec<u8>,
+    pub confirmation_tag: [u8; 32],
+    pub sender_pubkey: [u8; 32],
+    pub sender_id: String,
+    pub sender_name: String,
+}
+
+/// Receiver side of the three-message authenticated pairing exchange.
+pub struct ReceiverPairing {
+    pin: PinCode,
+    sender_eph_pub: [u8; 32],
+    receiver_eph_secret: EphemeralSecret,
+    receiver_eph_pub: [u8; 32],
+    salt: [u8; 16],
+}
+
+impl ReceiverPairing {
+    pub fn respond(
+        start: &SenderStart,
+        identity: DeviceIdentity,
+        pin: PinCode,
+    ) -> Result<(Self, ReceiverHello)> {
+        let mut rng = rand::rngs::OsRng;
+        let receiver_eph_secret = EphemeralSecret::random_from_rng(rng);
+        let receiver_eph_pub = X25519PublicKey::from(&receiver_eph_secret).to_bytes();
+        let mut salt = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rng, &mut salt);
+        let mut transcript = Vec::with_capacity(80);
+        transcript.extend_from_slice(&start.sender_eph_pub);
+        transcript.extend_from_slice(&receiver_eph_pub);
+        transcript.extend_from_slice(&salt);
+        let hello = ReceiverHello {
+            sender_eph_pub: start.sender_eph_pub,
+            receiver_eph_pub,
+            salt,
+            signature: identity.sign(&transcript),
+        };
+        Ok((
+            Self {
+                pin,
+                sender_eph_pub: start.sender_eph_pub,
+                receiver_eph_secret,
+                receiver_eph_pub,
+                salt,
+            },
+            hello,
+        ))
+    }
+
+    pub fn finish(self, finish: SenderFinish) -> Result<(SessionKeys, PairedDevice)> {
+        let mut transcript = Vec::with_capacity(80);
+        transcript.extend_from_slice(&self.receiver_eph_pub);
+        transcript.extend_from_slice(&self.sender_eph_pub);
+        transcript.extend_from_slice(&self.salt);
+        DeviceIdentity::verify(&finish.sender_pubkey, &transcript, &finish.signature)?;
+        let sender_public = X25519PublicKey::from(self.sender_eph_pub);
+        let shared = self
+            .receiver_eph_secret
+            .diffie_hellman(&sender_public)
+            .to_bytes();
+        let expected = confirmation_tag(&shared, &self.salt, &self.pin);
+        if !constant_time_eq(&expected, &finish.confirmation_tag) {
+            return Err(Error::PairingFailed("PIN confirmation failed".into()));
+        }
+        let keys = SessionKeys::derive(&shared, &self.salt, false)?;
+        let fingerprint = fingerprint(&finish.sender_pubkey);
+        Ok((
+            keys,
+            PairedDevice {
+                id: finish.sender_id,
+                name: finish.sender_name,
+                pubkey: finish.sender_pubkey,
+                fingerprint,
+            },
+        ))
+    }
+}
+
+/// Sender side of the three-message authenticated pairing exchange.
+pub struct SenderPairing {
+    identity: DeviceIdentity,
+    sender_eph_secret: EphemeralSecret,
+    sender_eph_pub: [u8; 32],
+}
+
+impl SenderPairing {
+    pub fn new(identity: DeviceIdentity) -> (Self, SenderStart) {
+        let sender_eph_secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let sender_eph_pub = X25519PublicKey::from(&sender_eph_secret).to_bytes();
+        (
+            Self {
+                identity,
+                sender_eph_secret,
+                sender_eph_pub,
+            },
+            SenderStart { sender_eph_pub },
+        )
+    }
+
+    pub fn finish(
+        self,
+        hello: &ReceiverHello,
+        expected_receiver_pubkey: &[u8; 32],
+        pin: &PinCode,
+        sender_id: impl Into<String>,
+        sender_name: impl Into<String>,
+    ) -> Result<(SenderFinish, SessionKeys)> {
+        if hello.sender_eph_pub != self.sender_eph_pub {
+            return Err(Error::PairingFailed(
+                "receiver hello is for a different sender".into(),
+            ));
+        }
+        let mut receiver_transcript = Vec::with_capacity(80);
+        receiver_transcript.extend_from_slice(&self.sender_eph_pub);
+        receiver_transcript.extend_from_slice(&hello.receiver_eph_pub);
+        receiver_transcript.extend_from_slice(&hello.salt);
+        DeviceIdentity::verify(
+            expected_receiver_pubkey,
+            &receiver_transcript,
+            &hello.signature,
+        )?;
+        let receiver_public = X25519PublicKey::from(hello.receiver_eph_pub);
+        let shared = self
+            .sender_eph_secret
+            .diffie_hellman(&receiver_public)
+            .to_bytes();
+        let mut sender_transcript = Vec::with_capacity(80);
+        sender_transcript.extend_from_slice(&hello.receiver_eph_pub);
+        sender_transcript.extend_from_slice(&self.sender_eph_pub);
+        sender_transcript.extend_from_slice(&hello.salt);
+        let finish = SenderFinish {
+            signature: self.identity.sign(&sender_transcript),
+            confirmation_tag: confirmation_tag(&shared, &hello.salt, pin),
+            sender_pubkey: self.identity.public_key_bytes(),
+            sender_id: sender_id.into(),
+            sender_name: sender_name.into(),
+        };
+        let keys = SessionKeys::derive(&shared, &hello.salt, true)?;
+        Ok((finish, keys))
+    }
+}
+
+fn confirmation_tag(shared: &[u8; 32], salt: &[u8; 16], pin: &PinCode) -> [u8; 32] {
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), shared);
+    let mut info = Vec::with_capacity(pin.as_str().len() + 15);
+    info.extend_from_slice(pin.as_str().as_bytes());
+    info.extend_from_slice(b"sender-confirm");
+    let mut tag = [0u8; 32];
+    // HKDF expansion to 32 bytes cannot fail for SHA-256.
+    hkdf.expand(&info, &mut tag)
+        .expect("valid HKDF output length");
+    tag
+}
+
+fn fingerprint(pubkey: &[u8; 32]) -> String {
+    URL_SAFE_NO_PAD.encode(&Sha256::digest(pubkey)[..12])
+}
+
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_validation_and_generation() {
+        let pin = PinCode::generate();
+        assert_eq!(pin.as_str().len(), 6);
+        assert!(pin.as_str().bytes().all(|byte| byte.is_ascii_digit()));
+        assert_eq!(PinCode::parse("001234").unwrap().as_str(), "001234");
+        assert!(PinCode::parse("12345").is_err());
+        assert!(PinCode::parse("１２３４５６").is_err());
+    }
+
+    #[test]
+    fn pairing_uri_round_trip_and_invalid_inputs() {
+        let uri = PairingUri {
+            version: 1,
+            host: "[::1] /receiver".into(),
+            port: 4321,
+            receiver_id: "device & one".into(),
+            pin: PinCode::parse("004219").unwrap(),
+            pubkey: [7; 32],
+        };
+        assert_eq!(PairingUri::parse(&uri.encode()).unwrap(), uri);
+        for bad in [
+            "https://pair?v=1",
+            "vb://pair?v=1",
+            "vb://pair?v=1&h=x&p=1&id=y&pin=123456&pk=bad",
+            "vb://pair?v=2&h=x&p=1&id=y&pin=123456&pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(
+                matches!(PairingUri::parse(bad), Err(Error::InvalidUri(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    fn exchange(
+        sender_pin: &str,
+        expected_key: [u8; 32],
+    ) -> Result<(SessionKeys, PairedDevice, SessionKeys)> {
+        let receiver_identity = DeviceIdentity::from_bytes([1; 32]);
+        let sender_identity = DeviceIdentity::from_bytes([2; 32]);
+        let (sender, start) = SenderPairing::new(sender_identity);
+        let (receiver, hello) =
+            ReceiverPairing::respond(&start, receiver_identity, PinCode::parse("123456")?)?;
+        let (finish, sender_keys) = sender.finish(
+            &hello,
+            &expected_key,
+            &PinCode::parse(sender_pin)?,
+            "sender-1",
+            "Sender",
+        )?;
+        let (receiver_keys, paired) = receiver.finish(finish)?;
+        Ok((receiver_keys, paired, sender_keys))
+    }
+
+    #[test]
+    fn full_pairing_succeeds_and_derives_opposite_directional_keys() {
+        let receiver_key = DeviceIdentity::from_bytes([1; 32]).public_key_bytes();
+        let (receiver, paired, sender) = exchange("123456", receiver_key).unwrap();
+        assert_eq!(receiver.tx_key, sender.rx_key);
+        assert_eq!(receiver.rx_key, sender.tx_key);
+        assert_eq!(paired.id, "sender-1");
+        assert_eq!(
+            paired.pubkey,
+            DeviceIdentity::from_bytes([2; 32]).public_key_bytes()
+        );
+    }
+
+    #[test]
+    fn wrong_pin_and_wrong_receiver_key_fail() {
+        let receiver_key = DeviceIdentity::from_bytes([1; 32]).public_key_bytes();
+        assert!(matches!(
+            exchange("654321", receiver_key),
+            Err(Error::PairingFailed(_))
+        ));
+        assert!(matches!(
+            exchange("123456", [9; 32]),
+            Err(Error::PairingFailed(_))
+        ));
+    }
+}
