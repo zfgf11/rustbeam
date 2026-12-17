@@ -1,7 +1,12 @@
 //! Minimal media capture and codec adapters used by VectorBeam network tools.
 
+pub mod audio;
+
 use thiserror::Error;
 
+#[cfg(feature = "opus")]
+pub use audio::OpusAudioCodec;
+pub use audio::{AudioDecoder, AudioEncoder, AudioError, CompressedAudioCodec, PcmAudioCodec};
 pub use vectorbeam::{FramePacketizer, FrameReassembler, ReassembledFrame};
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]

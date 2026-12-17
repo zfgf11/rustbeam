@@ -129,7 +129,8 @@ async fn handle_connection(
             .find(|(name, _)| name.trim().eq_ignore_ascii_case("Sec-WebSocket-Key"))
             .map(|(_, value)| value.trim().to_string());
         let Some(ws_key) = ws_key else {
-            let resp = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let resp =
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             stream.write_all(resp).await?;
             return Ok(());
         };
@@ -205,7 +206,13 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
@@ -258,8 +265,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -677,12 +692,16 @@ mod tests {
 
     #[tokio::test]
     async fn serves_player_validates_pin_and_streams_ws_frames() {
-        let server = WebShareServer::start("127.0.0.1", 0, "123456").await.unwrap();
+        let server = WebShareServer::start("127.0.0.1", 0, "123456")
+            .await
+            .unwrap();
         let addr = server.url().strip_prefix("http://").unwrap().to_string();
 
         // 1. GET / returns HTML player
         let mut http = TcpStream::connect(&addr).await.unwrap();
-        http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp = Vec::new();
         http.read_to_end(&mut resp).await.unwrap();
         let resp_str = String::from_utf8_lossy(&resp);

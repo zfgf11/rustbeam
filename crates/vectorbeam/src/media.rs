@@ -761,7 +761,14 @@ mod tests {
     #[test]
     fn deduplicates_trailing_parity_packets_for_completed_frame() {
         let packets = FramePacketizer::with_parity_shards(1200, 2)
-            .packetize(stream_id::VIDEO, 42, 1234, true, b"single shard frame", None)
+            .packetize(
+                stream_id::VIDEO,
+                42,
+                1234,
+                true,
+                b"single shard frame",
+                None,
+            )
             .unwrap();
         assert_eq!(packets.len(), 3);
 
@@ -770,7 +777,13 @@ mod tests {
         assert!(first.is_some());
         assert_eq!(first.unwrap().data, b"single shard frame");
 
-        assert!(reassembler.push_packet(packets[1].clone(), None).unwrap().is_none());
-        assert!(reassembler.push_packet(packets[2].clone(), None).unwrap().is_none());
+        assert!(reassembler
+            .push_packet(packets[1].clone(), None)
+            .unwrap()
+            .is_none());
+        assert!(reassembler
+            .push_packet(packets[2].clone(), None)
+            .unwrap()
+            .is_none());
     }
 }

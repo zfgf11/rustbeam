@@ -9,3 +9,6 @@ description = "Synthetic media capture and codec adapters for VectorBeam."
 [dependencies]
 vectorbeam = { path = "../vectorbeam" }
 thiserror = "2"
+
+[features]
+opus = []
