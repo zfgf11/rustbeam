@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Synthetic media capture and codec adapters for VectorBeam."
 
 [dependencies]
-vectorbeam = { version = "0.1.0", path = "../vectorbeam" }
+vectorbeam = { version = "0.1.1", path = "../vectorbeam" }
 thiserror = "2"
 
 [features]

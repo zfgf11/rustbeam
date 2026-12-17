@@ -74,10 +74,19 @@ pub async fn send_control(stream: &mut TcpStream, msg: &ControlMessage) -> Resul
     Ok(())
 }
 
+const MAX_CONTROL_PAYLOAD_LEN: usize = 64 * 1024;
+
 pub async fn recv_control(stream: &mut TcpStream) -> Result<ControlMessage> {
     let mut header = [0u8; 8];
     stream.read_exact(&mut header).await?;
     let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if len > MAX_CONTROL_PAYLOAD_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control frame exceeds maximum payload size",
+        )
+        .into());
+    }
     let mut frame = Vec::with_capacity(8 + len);
     frame.extend_from_slice(&header);
     frame.resize(8 + len, 0);
