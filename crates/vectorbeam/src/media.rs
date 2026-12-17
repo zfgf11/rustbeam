@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::crypto::PacketCipher;
 use crate::error::{Error, Result};
@@ -279,8 +279,11 @@ struct IncompleteFrame {
     parity: Vec<Option<MediaPacket>>,
 }
 
+const MAX_COMPLETED_FRAMES: usize = 64;
+
 pub struct FrameReassembler {
     frames: BTreeMap<(u8, u32), IncompleteFrame>,
+    completed: VecDeque<(u8, u32)>,
     needs_keyframe: bool,
     max_incomplete_frames: usize,
 }
@@ -289,6 +292,7 @@ impl FrameReassembler {
     pub fn new() -> Self {
         Self {
             frames: BTreeMap::new(),
+            completed: VecDeque::with_capacity(MAX_COMPLETED_FRAMES),
             needs_keyframe: false,
             max_incomplete_frames: 8,
         }
@@ -302,6 +306,9 @@ impl FrameReassembler {
         validate_packet(&packet)?;
         let header = packet.header;
         let key = (header.stream_id, header.frame_id);
+        if self.completed.contains(&key) {
+            return Ok(None);
+        }
         if !self.frames.contains_key(&key) {
             if self.frames.len() >= self.max_incomplete_frames {
                 if let Some(oldest) = self.frames.keys().next().copied() {
@@ -387,6 +394,10 @@ impl FrameReassembler {
             data,
         };
         self.frames.remove(&key);
+        if self.completed.len() >= MAX_COMPLETED_FRAMES {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(key);
         Ok(Some(frame))
     }
 
@@ -745,5 +756,21 @@ mod tests {
         }
         assert!(reassembler.take_needs_keyframe());
         assert!(!reassembler.take_needs_keyframe());
+    }
+
+    #[test]
+    fn deduplicates_trailing_parity_packets_for_completed_frame() {
+        let packets = FramePacketizer::with_parity_shards(1200, 2)
+            .packetize(stream_id::VIDEO, 42, 1234, true, b"single shard frame", None)
+            .unwrap();
+        assert_eq!(packets.len(), 3);
+
+        let mut reassembler = FrameReassembler::new();
+        let first = reassembler.push_packet(packets[0].clone(), None).unwrap();
+        assert!(first.is_some());
+        assert_eq!(first.unwrap().data, b"single shard frame");
+
+        assert!(reassembler.push_packet(packets[1].clone(), None).unwrap().is_none());
+        assert!(reassembler.push_packet(packets[2].clone(), None).unwrap().is_none());
     }
 }
