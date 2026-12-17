@@ -250,12 +250,13 @@ const PLAYER_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>VectorBeam Browser Receiver</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; color: #f5f7fa; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
-  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
-  canvas { max-width: 100vw; max-height: 100vh; width: auto; height: auto; object-fit: contain; background: #000; }
+  #stage { position: fixed; inset: 0; width: 100dvw; height: 100dvh; display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100dvw; max-height: 100dvh; width: auto; height: auto; object-fit: contain; background: #000; }
   #gate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #090d14; }
   .card { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 18px; padding: 28px 32px; width: 320px; text-align: center; }
   h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
@@ -289,7 +290,33 @@ const PLAYER_HTML: &str = r#"<!doctype html>
   const statsEl = document.getElementById('stats');
   const canvas = document.getElementById('screen');
   const ctx = canvas.getContext('2d');
-  document.getElementById('fsBtn').onclick = () => document.documentElement.requestFullscreen?.();
+  const fsBtn = document.getElementById('fsBtn');
+  let immersive = false;
+  fsBtn.onclick = () => {
+    const docEl = document.documentElement;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+      return;
+    }
+    const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+    if (req) {
+      Promise.resolve(req.call(docEl)).catch(() => {
+        immersive = !immersive;
+        hud.style.display = immersive ? 'none' : 'flex';
+        window.scrollTo(0, 1);
+      });
+    } else {
+      immersive = !immersive;
+      hud.style.display = immersive ? 'none' : 'flex';
+      window.scrollTo(0, 1);
+    }
+  };
+  canvas.addEventListener('click', () => {
+    if (immersive) {
+      immersive = false;
+      hud.style.display = 'flex';
+    }
+  });
 
   let decoder = null;
   let seenKey = false;
@@ -324,7 +351,7 @@ const PLAYER_HTML: &str = r#"<!doctype html>
       },
       error(e) { console.error(e); }
     });
-    decoder.configure({ codec: 'avc1.640028', optimizeForLatency: true });
+    decoder.configure({ codec: 'avc1.640033', optimizeForLatency: true });
 
     ws.onopen = () => {
       gate.style.display = 'none';
