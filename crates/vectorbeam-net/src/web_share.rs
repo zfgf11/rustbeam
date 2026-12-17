@@ -71,6 +71,18 @@ impl WebShareServer {
         packet.extend_from_slice(data);
         let _ = self.tx.send(Arc::new(packet));
     }
+
+    /// Broadcasts 48 kHz stereo Float32 LE PCM (`[2u8][timestamp_us:8 BE][pcm]`) to connected browsers.
+    pub fn push_audio_frame(&self, pcm_f32_le: &[u8], timestamp_us: u64) {
+        if pcm_f32_le.is_empty() || self.tx.receiver_count() == 0 {
+            return;
+        }
+        let mut packet = Vec::with_capacity(9 + pcm_f32_le.len());
+        packet.push(2);
+        packet.extend_from_slice(&timestamp_us.to_be_bytes());
+        packet.extend_from_slice(pcm_f32_le);
+        let _ = self.tx.send(Arc::new(packet));
+    }
 }
 
 impl Drop for WebShareServer {
@@ -272,7 +284,7 @@ const PLAYER_HTML: &str = r#"<!doctype html>
 <body>
 <div id="stage"><canvas id="screen"></canvas></div>
 <video id="fsVideo" playsinline muted></video>
-<div id="hud"><span id="stats">Connecting…</span><button id="fsBtn">Fullscreen</button></div>
+<div id="hud"><span id="stats">Connecting…</span><button id="muteBtn">Mute</button><button id="fsBtn">Fullscreen</button></div>
 <div id="gate">
   <div class="card">
     <h1>VectorBeam</h1>
@@ -294,8 +306,20 @@ const PLAYER_HTML: &str = r#"<!doctype html>
   const fsVideo = document.getElementById('fsVideo');
   const ctx = canvas.getContext('2d');
   const fsBtn = document.getElementById('fsBtn');
+  const muteBtn = document.getElementById('muteBtn');
   let immersive = false;
   let fsStream = null;
+  let muted = false;
+  let audioCtx = null;
+  let nextAudioTime = 0;
+
+  muteBtn.onclick = () => {
+    muted = !muted;
+    muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+    if (!muted && audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  };
   fsBtn.onclick = () => {
     const docEl = document.documentElement;
     if (document.fullscreenElement || document.webkitFullscreenElement) {
@@ -346,6 +370,17 @@ const PLAYER_HTML: &str = r#"<!doctype html>
     if (!('VideoDecoder' in window)) { errEl.textContent = 'Browser lacks WebCodecs VideoDecoder.'; return; }
     errEl.textContent = '';
 
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx && !audioCtx) {
+      try {
+        audioCtx = new AudioCtx({ sampleRate: 48000 });
+        nextAudioTime = audioCtx.currentTime;
+      } catch {}
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/ws?pin=${pin}`);
     ws.binaryType = 'arraybuffer';
@@ -386,7 +421,32 @@ const PLAYER_HTML: &str = r#"<!doctype html>
     ws.onmessage = (ev) => {
       const buf = new Uint8Array(ev.data);
       if (buf.length <= 9) return;
-      const isKey = buf[0] === 1;
+      const kind = buf[0];
+      if (kind === 2) {
+        if (muted || !audioCtx) return;
+        const pcmBytes = buf.length - 9;
+        const sampleCount = Math.floor(pcmBytes / 8);
+        if (sampleCount <= 0) return;
+        const audioBuf = audioCtx.createBuffer(2, sampleCount, 48000);
+        const left = audioBuf.getChannelData(0);
+        const right = audioBuf.getChannelData(1);
+        const view = new DataView(buf.buffer, buf.byteOffset + 9, sampleCount * 8);
+        for (let i = 0; i < sampleCount; i++) {
+          left[i] = view.getFloat32(i * 8, true);
+          right[i] = view.getFloat32(i * 8 + 4, true);
+        }
+        const now = audioCtx.currentTime;
+        if (nextAudioTime < now || nextAudioTime > now + 0.25) {
+          nextAudioTime = now + 0.02;
+        }
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(audioCtx.destination);
+        src.start(nextAudioTime);
+        nextAudioTime += audioBuf.duration;
+        return;
+      }
+      const isKey = kind === 1;
       if (!seenKey && !isKey) return;
       seenKey = true;
       const view = new DataView(buf.buffer, buf.byteOffset, 9);
@@ -455,5 +515,13 @@ mod tests {
         assert_eq!(frame[1], 18); // 9 header bytes + 9 payload bytes
         assert_eq!(frame[2], 1); // keyframe flag
         assert_eq!(&frame[11..20], b"h264-test");
+
+        server.push_audio_frame(b"pcm12345", 888);
+        let mut audio_frame = [0u8; 19];
+        ws.read_exact(&mut audio_frame).await.unwrap();
+        assert_eq!(audio_frame[0], 0x82);
+        assert_eq!(audio_frame[1], 17); // 9 header bytes + 8 payload bytes
+        assert_eq!(audio_frame[2], 2); // audio type byte
+        assert_eq!(&audio_frame[11..19], b"pcm12345");
     }
 }
