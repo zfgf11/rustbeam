@@ -6,6 +6,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time;
 
 pub mod mdns;
+pub mod web_share;
 
 use vectorbeam::{
     ControlFrame, ControlMessage, DeviceIdentity, PacketCipher, PairedDevice, PairingUri, PinCode,
