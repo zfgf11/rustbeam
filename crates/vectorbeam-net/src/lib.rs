@@ -1,15 +1,18 @@
 use std::time::{Duration, Instant};
 
+use qrcode::{Color, QrCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time;
 
+pub mod mdns;
+
+use vectorbeam::{
+    ControlFrame, ControlMessage, DeviceIdentity, PacketCipher, PairedDevice, PairingUri, PinCode,
+    ReceiverPairing, SecurityMode, SenderPairing, SenderStart, SessionKeys,
+};
 pub use vectorbeam::{MediaPacket, MediaPacketHeader};
 pub use vectorbeam_media::{EncodedFrame, FramePacketizer, FrameReassembler, ReassembledFrame};
-use vectorbeam::{
-    ControlFrame, ControlMessage, DeviceIdentity, PairedDevice, PairingUri, PinCode,
-    PacketCipher, ReceiverPairing, SecurityMode, SenderPairing, SenderStart, SessionKeys,
-};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -19,11 +22,49 @@ pub enum NetError {
     Protocol(#[from] vectorbeam::Error),
     #[error("media error: {0}")]
     Media(#[from] vectorbeam_media::MediaError),
+    #[error("mDNS error: {0}")]
+    Mdns(String),
+    #[error("QR code error: {0}")]
+    Qr(String),
     #[error("unexpected control message: {0}")]
     UnexpectedMessage(String),
 }
 
 pub type Result<T> = std::result::Result<T, NetError>;
+
+/// Renders a QR code as Unicode half-blocks with a four-module quiet zone.
+pub fn render_qr_terminal(data: &str) -> Result<String> {
+    let code = QrCode::new(data.as_bytes()).map_err(|error| NetError::Qr(error.to_string()))?;
+    let width = code.width();
+    let padded_width = width + 8;
+    let padded_height = width + 8;
+    let mut output = String::new();
+
+    for y in (0..padded_height).step_by(2) {
+        for x in 0..padded_width {
+            let module = |x: usize, y: usize| {
+                x >= 4
+                    && x < width + 4
+                    && y >= 4
+                    && y < width + 4
+                    && code[(x - 4, y - 4)] == Color::Dark
+            };
+            let top = module(x, y);
+            let bottom = module(x, y + 1);
+            output.push(match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        if y + 2 < padded_height {
+            output.push('\n');
+        }
+    }
+
+    Ok(output)
+}
 
 pub async fn send_control(stream: &mut TcpStream, msg: &ControlMessage) -> Result<()> {
     let frame = ControlFrame::encode(msg)?;
@@ -101,16 +142,23 @@ pub async fn sender_pair_over_tcp(
             let ack = recv_control(stream).await?;
             match ack {
                 ControlMessage::PairAck {
-                    accepted: true, reason: None | Some(_)
-                } => Ok((keys, PairedDevice {
-                    id: uri.receiver_id.clone(),
-                    name: "VectorBeam Receiver".into(),
-                    pubkey: receiver_identity_pub,
-                    fingerprint: "".into(),
-                })),
-                ControlMessage::PairAck { reason, .. } => Err(NetError::UnexpectedMessage(format!(
-                    "pairing rejected: {}", reason.unwrap_or_else(|| "unknown reason".into())
-                ))),
+                    accepted: true,
+                    reason: None | Some(_),
+                } => Ok((
+                    keys,
+                    PairedDevice {
+                        id: uri.receiver_id.clone(),
+                        name: "VectorBeam Receiver".into(),
+                        pubkey: receiver_identity_pub,
+                        fingerprint: "".into(),
+                    },
+                )),
+                ControlMessage::PairAck { reason, .. } => {
+                    Err(NetError::UnexpectedMessage(format!(
+                        "pairing rejected: {}",
+                        reason.unwrap_or_else(|| "unknown reason".into())
+                    )))
+                }
                 other => Err(NetError::UnexpectedMessage(format!("{other:?}"))),
             }
         }
@@ -135,7 +183,10 @@ pub async fn receiver_pair_over_tcp(
         } => (
             sender_id,
             sender_name,
-            SenderStart { sender_eph_pub, security_mode },
+            SenderStart {
+                sender_eph_pub,
+                security_mode,
+            },
             sender_identity_pub,
         ),
         other => return Err(NetError::UnexpectedMessage(format!("{other:?}"))),
@@ -158,7 +209,11 @@ pub async fn receiver_pair_over_tcp(
 
     let verify = recv_control(stream).await?;
     match verify {
-        ControlMessage::PairVerify { hmac_tag, pq_ciphertext, signature } => {
+        ControlMessage::PairVerify {
+            hmac_tag,
+            pq_ciphertext,
+            signature,
+        } => {
             let finish = vectorbeam::SenderFinish {
                 signature,
                 confirmation_tag: hmac_tag,
@@ -170,14 +225,25 @@ pub async fn receiver_pair_over_tcp(
             let result = pairing.finish(finish);
             match result {
                 Ok((keys, paired)) => {
-                    send_control(stream, &ControlMessage::PairAck { accepted: true, reason: None }).await?;
+                    send_control(
+                        stream,
+                        &ControlMessage::PairAck {
+                            accepted: true,
+                            reason: None,
+                        },
+                    )
+                    .await?;
                     Ok((keys, paired, start.security_mode))
                 }
                 Err(error) => {
-                    send_control(stream, &ControlMessage::PairAck {
-                        accepted: false,
-                        reason: Some(error.to_string()),
-                    }).await?;
+                    send_control(
+                        stream,
+                        &ControlMessage::PairAck {
+                            accepted: false,
+                            reason: Some(error.to_string()),
+                        },
+                    )
+                    .await?;
                     Err(error.into())
                 }
             }
@@ -279,4 +345,21 @@ pub async fn receive_frames(
             needs_keyframe_count,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_qr_terminal;
+
+    #[test]
+    fn renders_pairing_uri_as_multiline_blocks() {
+        let output =
+            render_qr_terminal("vb://pair?v=1&h=127.0.0.1&p=4242&id=tv&pin=123456&pk=AAAA")
+                .unwrap();
+
+        assert!(output.lines().count() > 1);
+        assert!(output
+            .chars()
+            .any(|character| matches!(character, '▀' | '▄' | '█')));
+    }
 }

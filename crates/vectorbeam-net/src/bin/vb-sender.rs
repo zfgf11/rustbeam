@@ -2,9 +2,12 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use tokio::net::{TcpStream, UdpSocket};
+use vectorbeam::{
+    AudioCodec, ChromaSubsampling, ControlMessage, DeviceIdentity, DeviceRole, PairingUri,
+    SecurityMode, VideoCodec,
+};
 use vectorbeam_media::{FramePacketizer, PassthroughCodec, SyntheticCapturer};
 use vectorbeam_net::{send_control, send_encoded_frame, sender_pair_over_tcp};
-use vectorbeam::{AudioCodec, ChromaSubsampling, ControlMessage, DeviceIdentity, PairingUri, SecurityMode, VideoCodec};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ModeArg {
@@ -27,8 +30,10 @@ impl From<ModeArg> for SecurityMode {
 #[derive(Parser, Debug)]
 #[command(name = "vb-sender")]
 struct Args {
+    #[arg(long, required_unless_present = "discover")]
+    uri: Option<String>,
     #[arg(long)]
-    uri: String,
+    discover: bool,
     #[arg(long, default_value_t = 4243)]
     media_port: u16,
     #[arg(long, default_value = "encrypted", value_enum)]
@@ -48,7 +53,27 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let uri = PairingUri::parse(&args.uri)?;
+    if args.discover {
+        let devices = vectorbeam_net::mdns::discover_devices(Duration::from_secs(2))?;
+        let mut found_receiver = false;
+        for (device, ip) in devices {
+            if device.role == DeviceRole::Receiver {
+                found_receiver = true;
+                println!(
+                    "{} ({}) at {}",
+                    device.name,
+                    device.id,
+                    std::net::SocketAddr::new(ip, device.port),
+                );
+            }
+        }
+        if !found_receiver {
+            println!("No VectorBeam receivers discovered.");
+        }
+        return Ok(());
+    }
+
+    let uri = PairingUri::parse(args.uri.as_deref().ok_or("--uri is required")?)?;
     let tcp_addr = format!("{}:{}", uri.host, uri.port).parse::<std::net::SocketAddr>()?;
     let mut stream = TcpStream::connect(tcp_addr).await?;
     let mode: SecurityMode = args.mode.into();
@@ -60,22 +85,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "vb-sender",
         "VectorBeam Sender",
         mode,
-    ).await?;
+    )
+    .await?;
     println!("Paired with {} ({})", paired.name, paired.id);
 
-    send_control(&mut stream, &ControlMessage::DisplayConfigRequest {
-        width: args.width,
-        height: args.height,
-        fps: args.fps,
-        dpi_scale: 1.0,
-        codec: VideoCodec::H264,
-        chroma: ChromaSubsampling::Yuv420,
-        hdr: false,
-        virtual_display: false,
-        audio_enabled: false,
-        audio_codec: AudioCodec::Opus,
-        security_mode: mode,
-    }).await?;
+    send_control(
+        &mut stream,
+        &ControlMessage::DisplayConfigRequest {
+            width: args.width,
+            height: args.height,
+            fps: args.fps,
+            dpi_scale: 1.0,
+            codec: VideoCodec::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            hdr: false,
+            virtual_display: false,
+            audio_enabled: false,
+            audio_codec: AudioCodec::Opus,
+            security_mode: mode,
+        },
+    )
+    .await?;
 
     match vectorbeam_net::recv_control(&mut stream).await? {
         ControlMessage::DisplayConfigAck { accepted: true, .. } => {}
@@ -108,7 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cipher.as_ref(),
             args.drop_every,
             &mut packet_counter,
-        ).await?;
+        )
+        .await?;
         if args.fps > 0 {
             tokio::time::sleep(Duration::from_secs_f64(1.0 / args.fps as f64)).await;
         }

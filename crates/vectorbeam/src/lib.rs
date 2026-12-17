@@ -8,6 +8,7 @@
 /// Protocol major version.
 pub const PROTOCOL_VERSION: u16 = 1;
 
+pub mod abr;
 pub mod control;
 pub mod crypto;
 pub mod discovery;
@@ -15,7 +16,9 @@ pub mod error;
 pub mod fec;
 pub mod media;
 pub mod pairing;
+pub mod sync;
 
+pub use abr::{BitrateConfig, BitrateController, StreamTargets};
 pub use control::{ControlFrame, ControlMessage, InputEventKind, CONTROL_MAGIC};
 pub use crypto::{PacketCipher, SecurityMode, SessionKeys};
 pub use discovery::{
@@ -23,7 +26,7 @@ pub use discovery::{
     MDNS_SERVICE_TYPE,
 };
 pub use error::{Error, Result};
-pub use fec::{FecScheme, XorFec};
+pub use fec::{FecScheme, ReedSolomonFec, XorFec};
 pub use media::{
     flags, stream_id, FramePacketizer, FrameReassembler, MediaPacket, MediaPacketHeader,
     ReassembledFrame, DEFAULT_MAX_SHARD_PAYLOAD, MEDIA_MAGIC,
@@ -32,3 +35,4 @@ pub use pairing::{
     DeviceIdentity, PairedDevice, PairingUri, PinCode, ReceiverHello, ReceiverPairing,
     SenderFinish, SenderPairing, SenderStart,
 };
+pub use sync::ClockSync;

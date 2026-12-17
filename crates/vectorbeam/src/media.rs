@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::crypto::PacketCipher;
 use crate::error::{Error, Result};
-use crate::fec::{FecScheme, XorFec};
+use crate::fec::{FecScheme, ReedSolomonFec, XorFec};
 
 pub const MEDIA_MAGIC: [u8; 2] = *b"VM";
 pub const DEFAULT_MAX_SHARD_PAYLOAD: usize = 1200;
@@ -120,14 +120,18 @@ impl MediaPacket {
 
 pub struct FramePacketizer {
     max_shard_payload: usize,
-    fec_enabled: bool,
+    parity_shards: u16,
 }
 
 impl FramePacketizer {
     pub fn new(max_shard_payload: usize, fec_enabled: bool) -> Self {
+        Self::with_parity_shards(max_shard_payload, u16::from(fec_enabled))
+    }
+
+    pub fn with_parity_shards(max_shard_payload: usize, parity_shards: u16) -> Self {
         Self {
             max_shard_payload: max_shard_payload.max(1),
-            fec_enabled,
+            parity_shards,
         }
     }
 
@@ -156,7 +160,12 @@ impl FramePacketizer {
             return Err(Error::InvalidPacket("frame has too many shards".into()));
         }
         let data_count = chunks.len() as u16;
-        let parity_count = u16::from(self.fec_enabled);
+        let parity_count = self.parity_shards;
+        if data_count as usize + parity_count as usize > u16::MAX as usize + 1 {
+            return Err(Error::InvalidPacket(
+                "frame has too many total shards".into(),
+            ));
+        }
         let mut packets = Vec::with_capacity(chunks.len() + parity_count as usize);
         let mut wire_data = Vec::with_capacity(chunks.len());
         for (index, plaintext) in chunks.iter().enumerate() {
@@ -197,43 +206,50 @@ impl FramePacketizer {
             wire_data.push(payload.clone());
             packets.push(MediaPacket { header, payload });
         }
-        if self.fec_enabled {
-            let refs: Vec<&[u8]> = wire_data.iter().map(Vec::as_slice).collect();
-            let parity_bytes = XorFec.encode_parity(&refs)?;
-            let mut parity_payload = Vec::with_capacity(2 + chunks.len() * 2 + parity_bytes.len());
-            parity_payload.extend_from_slice(&data_count.to_be_bytes());
+        if parity_count > 0 {
+            let shard_refs: Vec<&[u8]> = wire_data.iter().map(Vec::as_slice).collect();
+            let parity_bytes = if parity_count == 1 {
+                vec![XorFec.encode_parity(&shard_refs)?]
+            } else {
+                ReedSolomonFec::encode_parity_shards(&shard_refs, parity_count as usize)?
+            };
+            let mut metadata = Vec::with_capacity(2 + chunks.len() * 2);
+            metadata.extend_from_slice(&data_count.to_be_bytes());
             for shard in &wire_data {
                 let len = u16::try_from(shard.len()).map_err(|_| {
                     Error::InvalidPacket("FEC shard length exceeds protocol limit".into())
                 })?;
-                parity_payload.extend_from_slice(&len.to_be_bytes());
+                metadata.extend_from_slice(&len.to_be_bytes());
             }
-            parity_payload.extend_from_slice(&parity_bytes);
-            let payload_len = u16::try_from(parity_payload.len()).map_err(|_| {
-                Error::InvalidPacket("FEC parity payload exceeds protocol limit".into())
-            })?;
-            let parity_header = MediaPacketHeader {
-                magic: MEDIA_MAGIC,
-                flags: (if keyframe { flags::KEYFRAME } else { 0 })
-                    | (if cipher.is_some() {
-                        flags::ENCRYPTED
-                    } else {
-                        0
-                    })
-                    | flags::FEC_PARITY
-                    | flags::END_OF_FRAME,
-                stream_id,
-                frame_id,
-                timestamp_us,
-                shard_index: data_count,
-                data_shards: data_count,
-                parity_shards: parity_count,
-                payload_len,
-            };
-            packets.push(MediaPacket {
-                header: parity_header,
-                payload: parity_payload,
-            });
+            for (index, parity_shard) in parity_bytes.into_iter().enumerate() {
+                let mut parity_payload = metadata.clone();
+                parity_payload.extend_from_slice(&parity_shard);
+                let payload_len = u16::try_from(parity_payload.len()).map_err(|_| {
+                    Error::InvalidPacket("FEC parity payload exceeds protocol limit".into())
+                })?;
+                let parity_header = MediaPacketHeader {
+                    magic: MEDIA_MAGIC,
+                    flags: (if keyframe { flags::KEYFRAME } else { 0 })
+                        | (if cipher.is_some() {
+                            flags::ENCRYPTED
+                        } else {
+                            0
+                        })
+                        | flags::FEC_PARITY
+                        | flags::END_OF_FRAME,
+                    stream_id,
+                    frame_id,
+                    timestamp_us,
+                    shard_index: data_count + index as u16,
+                    data_shards: data_count,
+                    parity_shards: parity_count,
+                    payload_len,
+                };
+                packets.push(MediaPacket {
+                    header: parity_header,
+                    payload: parity_payload,
+                });
+            }
         }
         Ok(packets)
     }
@@ -260,7 +276,7 @@ struct IncompleteFrame {
     data_shards: u16,
     parity_shards: u16,
     shards: Vec<Option<MediaPacket>>,
-    parity: Option<MediaPacket>,
+    parity: Vec<Option<MediaPacket>>,
 }
 
 pub struct FrameReassembler {
@@ -301,7 +317,7 @@ impl FrameReassembler {
                     data_shards: header.data_shards,
                     parity_shards: header.parity_shards,
                     shards: vec![None; header.data_shards as usize],
-                    parity: None,
+                    parity: vec![None; header.parity_shards as usize],
                 },
             );
         }
@@ -315,8 +331,9 @@ impl FrameReassembler {
             ));
         }
         if header.flags & flags::FEC_PARITY != 0 {
-            if state.parity.is_none() {
-                state.parity = Some(packet);
+            let parity_index = (header.shard_index - header.data_shards) as usize;
+            if state.parity[parity_index].is_none() {
+                state.parity[parity_index] = Some(packet);
             }
         } else {
             let slot = &mut state.shards[header.shard_index as usize];
@@ -332,13 +349,26 @@ impl FrameReassembler {
             .enumerate()
             .filter_map(|(i, shard)| shard.is_none().then_some(i))
             .collect();
-        let can_recover = missing.len() == 1 && state.parity.is_some() && state.parity_shards > 0;
+        let received_data_count = state.shards.iter().filter(|shard| shard.is_some()).count();
+        let received_parity_count = state.parity.iter().filter(|shard| shard.is_some()).count();
+        let can_recover = if state.parity_shards == 1 {
+            missing.len() == 1 && received_parity_count > 0
+        } else if state.parity_shards >= 2 {
+            !missing.is_empty()
+                && received_data_count + received_parity_count >= state.data_shards as usize
+        } else {
+            false
+        };
         if !missing.is_empty() && !can_recover {
             return Ok(None);
         }
 
         if can_recover {
-            self.recover_one(key, missing[0])?;
+            if state.parity_shards == 1 {
+                self.recover_one(key, missing[0])?;
+            } else {
+                self.recover_many(key)?;
+            }
         }
         let state = self.frames.get(&key).expect("frame remains present");
         if state.shards.iter().any(Option::is_none) {
@@ -366,7 +396,12 @@ impl FrameReassembler {
 
     fn recover_one(&mut self, key: (u8, u32), missing_index: usize) -> Result<()> {
         let state = self.frames.get_mut(&key).expect("frame exists");
-        let parity_packet = state.parity.as_ref().expect("recovery requires parity");
+        let parity_packet = state
+            .parity
+            .iter()
+            .flatten()
+            .next()
+            .expect("recovery requires parity");
         if parity_packet.payload.len() < 2 {
             return Err(Error::FecRecoveryFailed("truncated parity metadata".into()));
         }
@@ -430,6 +465,96 @@ impl FrameReassembler {
             header,
             payload: recovered,
         });
+        Ok(())
+    }
+
+    fn recover_many(&mut self, key: (u8, u32)) -> Result<()> {
+        let state = self.frames.get_mut(&key).expect("frame exists");
+        let parity_packet = state.parity.iter().flatten().next().ok_or_else(|| {
+            Error::FecRecoveryFailed("no Reed-Solomon parity is available".into())
+        })?;
+        let count = state.data_shards as usize;
+        let metadata_len = 2 + count * 2;
+        if parity_packet.payload.len() < metadata_len {
+            return Err(Error::FecRecoveryFailed("truncated parity metadata".into()));
+        }
+        let declared_count =
+            u16::from_be_bytes([parity_packet.payload[0], parity_packet.payload[1]]) as usize;
+        if declared_count != count {
+            return Err(Error::FecRecoveryFailed(
+                "invalid parity length table".into(),
+            ));
+        }
+        let metadata = &parity_packet.payload[..metadata_len];
+        let mut lengths = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = 2 + index * 2;
+            lengths.push(u16::from_be_bytes([
+                parity_packet.payload[at],
+                parity_packet.payload[at + 1],
+            ]) as usize);
+        }
+
+        let mut shards: Vec<Option<Vec<u8>>> = state
+            .shards
+            .iter()
+            .map(|shard| shard.as_ref().map(|packet| packet.payload.clone()))
+            .collect();
+        for parity in &state.parity {
+            if let Some(packet) = parity {
+                if packet.payload.len() < metadata_len
+                    || packet.payload[..metadata_len] != *metadata
+                {
+                    return Err(Error::FecRecoveryFailed(
+                        "inconsistent Reed-Solomon parity metadata".into(),
+                    ));
+                }
+                shards.push(Some(packet.payload[metadata_len..].to_vec()));
+            } else {
+                shards.push(None);
+            }
+        }
+        ReedSolomonFec::recover_shards(
+            &mut shards,
+            state.data_shards as usize,
+            state.parity_shards as usize,
+        )?;
+
+        for index in 0..count {
+            if state.shards[index].is_some() {
+                continue;
+            }
+            let mut payload = shards[index].take().ok_or_else(|| {
+                Error::FecRecoveryFailed("data shard was not reconstructed".into())
+            })?;
+            let expected_len = lengths[index];
+            if expected_len > payload.len() {
+                return Err(Error::FecRecoveryFailed(
+                    "recovered shard is shorter than its advertised length".into(),
+                ));
+            }
+            payload.truncate(expected_len);
+            let parity_header = parity_packet.header;
+            let mut recovered_flags = parity_header.flags & (flags::KEYFRAME | flags::ENCRYPTED);
+            if index + 1 == count {
+                recovered_flags |= flags::END_OF_FRAME;
+            }
+            let payload_len = u16::try_from(payload.len()).map_err(|_| {
+                Error::FecRecoveryFailed("recovered shard exceeds protocol limit".into())
+            })?;
+            let header = MediaPacketHeader {
+                magic: MEDIA_MAGIC,
+                flags: recovered_flags,
+                stream_id: key.0,
+                frame_id: key.1,
+                timestamp_us: state.timestamp_us,
+                shard_index: index as u16,
+                data_shards: state.data_shards,
+                parity_shards: state.parity_shards,
+                payload_len,
+            };
+            state.shards[index] = Some(MediaPacket { header, payload });
+        }
         Ok(())
     }
 }
@@ -575,6 +700,29 @@ mod tests {
             }
         }
         assert_eq!(result.unwrap().data, b"encrypted frame data");
+    }
+
+    #[test]
+    fn encrypted_rs_fec_recovers_two_dropped_shards() {
+        let cipher = PacketCipher::new(&[0x5a; 32]);
+        let data = vec![b'R'; 140];
+        let packets = FramePacketizer::with_parity_shards(64, 2)
+            .packetize(stream_id::VIDEO, 4, 987, true, &data, Some(&cipher))
+            .unwrap();
+        let data_count = packets[0].header.data_shards as usize;
+        assert!(data_count >= 3);
+
+        let mut reassembler = FrameReassembler::new();
+        let mut result = None;
+        for (index, packet) in packets.into_iter().enumerate() {
+            if index != 1 && index != 2 {
+                result = reassembler
+                    .push_packet(packet, Some(&cipher))
+                    .unwrap()
+                    .or(result);
+            }
+        }
+        assert_eq!(result.unwrap().data, data);
     }
 
     #[test]

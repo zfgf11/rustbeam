@@ -13,3 +13,5 @@ vectorbeam-media = { path = "../vectorbeam-media" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
+mdns-sd = "0.23"
+qrcode = "0.15"
