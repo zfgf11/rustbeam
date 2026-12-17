@@ -94,17 +94,39 @@ secret: expand with `PIN bytes || "sender-confirm"` as the info string to 32
 bytes. The receiver compares the tag in constant time. A wrong PIN or invalid
 identity signature fails pairing.
 
-### 3.3 Directional session keys
+### 3.3 Security modes and directional session keys
 
-`SessionKeys` contains separate 32-byte transmit and receive keys. From the
-shared secret and salt, HKDF-SHA256 expands these labels to 32 bytes each:
+`SecurityMode` defines how the paired session protects media and whether the
+handshake includes post-quantum key encapsulation:
 
-- `vectorbeam-v1-init-tx`
-- `vectorbeam-v1-resp-tx`
+- `Unencrypted`: no media-packet encryption and no ML-KEM exchange.
+- `Encrypted`: ChaCha20-Poly1305 media-packet encryption using the X25519-derived
+  session keys.
+- `QuantumSafe`: ChaCha20-Poly1305 media-packet encryption with an X25519 +
+  ML-KEM-768 hybrid key exchange.
 
-The sender/initiator uses the first as `tx_key` and second as `rx_key`; the
-receiver/responder uses the reverse assignment. Therefore sender TX equals
-receiver RX, and sender RX equals receiver TX.
+For `Encrypted` and `Unencrypted`, the handshake derives an X25519 shared secret
+and uses it as the session secret. For `QuantumSafe`, the receiver generates an
+ML-KEM-768 encapsulation/decapsulation key pair and includes the encapsulation
+key in `ReceiverHello` as `pq_encap_key`. The sender encapsulates against that
+key and includes the resulting ciphertext in `SenderFinish` as `pq_ciphertext`.
+The receiver decapsulates it to obtain the same 32-byte ML-KEM shared secret.
+The hybrid input keying material is:
+
+```text
+ikm = x25519_shared || pq_shared
+```
+
+where `||` denotes byte concatenation. HKDF-SHA256 with the 16-byte pairing
+salt derives the final 32-byte directional keys. For an X25519-only session,
+it expands `vectorbeam-v1-init-tx` and `vectorbeam-v1-resp-tx`; for a hybrid
+session, it expands `vectorbeam-v1-pq-init-tx` and
+`vectorbeam-v1-pq-resp-tx`.
+
+`SessionKeys` contains separate 32-byte transmit and receive keys. The
+sender/initiator uses the initiator expansion as `tx_key` and the responder
+expansion as `rx_key`; the receiver/responder uses the reverse assignment.
+Therefore sender TX equals receiver RX, and sender RX equals receiver TX.
 
 ## 4. Control channel
 
@@ -148,9 +170,11 @@ The kind byte is assigned as follows:
 | 14 | `Error` |
 
 `DisplayConfigRequest` carries width, height, FPS, DPI scale, `VideoCodec`,
-`ChromaSubsampling`, HDR, `virtual_display`, audio-enabled, and `AudioCodec`
-fields. Video codecs are `H264`, `Hevc`, and `Av1`; chroma formats are `Yuv420`
-and `Yuv444`; audio codecs are `Opus` and `Pcm`. `DisplayConfigAck` carries
+`ChromaSubsampling`, HDR, `virtual_display`, audio-enabled, `AudioCodec`, and
+`security_mode` fields. Video codecs are `H264`, `Hevc`, and `Av1`; chroma
+formats are `Yuv420` and `Yuv444`; audio codecs are `Opus` and `Pcm`.
+`security_mode` is `Unencrypted`, `Encrypted`, or `QuantumSafe` and must agree
+with the negotiated mode of the pairing session. `DisplayConfigAck` carries
 acceptance, negotiated width/height/FPS, and an optional reason. Other message
 field layouts are the public Rust enum variants in `control.rs`; all payloads
 use `postcard` serialization, not JSON.

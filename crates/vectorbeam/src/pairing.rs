@@ -1,11 +1,13 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
+use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
+use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
-use crate::crypto::SessionKeys;
+use crate::crypto::{SecurityMode, SessionKeys};
 use crate::error::{Error, Result};
 
 /// A six-digit, zero-padded pairing PIN.
@@ -216,6 +218,7 @@ pub struct PairedDevice {
 #[derive(Clone, Debug)]
 pub struct SenderStart {
     pub sender_eph_pub: [u8; 32],
+    pub security_mode: SecurityMode,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +226,7 @@ pub struct ReceiverHello {
     pub sender_eph_pub: [u8; 32],
     pub receiver_eph_pub: [u8; 32],
     pub salt: [u8; 16],
+    pub pq_encap_key: Option<Vec<u8>>,
     pub signature: Vec<u8>,
 }
 
@@ -230,6 +234,7 @@ pub struct ReceiverHello {
 pub struct SenderFinish {
     pub signature: Vec<u8>,
     pub confirmation_tag: [u8; 32],
+    pub pq_ciphertext: Option<Vec<u8>>,
     pub sender_pubkey: [u8; 32],
     pub sender_id: String,
     pub sender_name: String,
@@ -242,6 +247,8 @@ pub struct ReceiverPairing {
     receiver_eph_secret: EphemeralSecret,
     receiver_eph_pub: [u8; 32],
     salt: [u8; 16],
+    security_mode: SecurityMode,
+    pq_decapsulation_key: Option<DecapsulationKey<MlKem768Params>>,
 }
 
 impl ReceiverPairing {
@@ -255,14 +262,29 @@ impl ReceiverPairing {
         let receiver_eph_pub = X25519PublicKey::from(&receiver_eph_secret).to_bytes();
         let mut salt = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rng, &mut salt);
-        let mut transcript = Vec::with_capacity(80);
+        let (pq_decapsulation_key, pq_encapsulation_key) =
+            if start.security_mode == SecurityMode::QuantumSafe {
+                let (dk, ek) = MlKem768::generate(&mut rng);
+                (Some(dk), Some(ek))
+            } else {
+                (None, None)
+            };
+        let pq_encap_key = pq_encapsulation_key
+            .as_ref()
+            .map(|ek| ek.as_bytes().as_slice().to_vec());
+        let mut transcript =
+            Vec::with_capacity(80 + pq_encap_key.as_ref().map_or(0, |key| key.len()));
         transcript.extend_from_slice(&start.sender_eph_pub);
         transcript.extend_from_slice(&receiver_eph_pub);
         transcript.extend_from_slice(&salt);
+        if let Some(key) = &pq_encap_key {
+            transcript.extend_from_slice(key);
+        }
         let hello = ReceiverHello {
             sender_eph_pub: start.sender_eph_pub,
             receiver_eph_pub,
             salt,
+            pq_encap_key,
             signature: identity.sign(&transcript),
         };
         Ok((
@@ -272,27 +294,65 @@ impl ReceiverPairing {
                 receiver_eph_secret,
                 receiver_eph_pub,
                 salt,
+                security_mode: start.security_mode,
+                pq_decapsulation_key,
             },
             hello,
         ))
     }
 
     pub fn finish(self, finish: SenderFinish) -> Result<(SessionKeys, PairedDevice)> {
-        let mut transcript = Vec::with_capacity(80);
+        let mut transcript =
+            Vec::with_capacity(80 + finish.pq_ciphertext.as_ref().map_or(0, |ct| ct.len()));
         transcript.extend_from_slice(&self.receiver_eph_pub);
         transcript.extend_from_slice(&self.sender_eph_pub);
         transcript.extend_from_slice(&self.salt);
+        if let Some(ciphertext) = &finish.pq_ciphertext {
+            transcript.extend_from_slice(ciphertext);
+        }
         DeviceIdentity::verify(&finish.sender_pubkey, &transcript, &finish.signature)?;
         let sender_public = X25519PublicKey::from(self.sender_eph_pub);
-        let shared = self
+        let x25519_shared = self
             .receiver_eph_secret
             .diffie_hellman(&sender_public)
             .to_bytes();
-        let expected = confirmation_tag(&shared, &self.salt, &self.pin);
+
+        let pq_shared = match (
+            self.security_mode,
+            self.pq_decapsulation_key,
+            finish.pq_ciphertext,
+        ) {
+            (SecurityMode::QuantumSafe, Some(dk), Some(ciphertext)) => {
+                let encoded_ct = ml_kem::Ciphertext::<MlKem768>::try_from(ciphertext.as_slice())
+                    .map_err(|_| Error::PairingFailed("invalid ML-KEM ciphertext length".into()))?;
+                let shared = dk
+                    .decapsulate(&encoded_ct)
+                    .map_err(|_| Error::PairingFailed("ML-KEM decapsulation failed".into()))?;
+                Some(
+                    shared
+                        .as_slice()
+                        .try_into()
+                        .expect("ML-KEM shared key is 32 bytes"),
+                )
+            }
+            (SecurityMode::QuantumSafe, _, _) => {
+                return Err(Error::PairingFailed("missing ML-KEM ciphertext".into()));
+            }
+            (_, None, None) => None,
+            _ => return Err(Error::PairingFailed("unexpected ML-KEM ciphertext".into())),
+        };
+
+        let confirmation_secret = combined_secret(&x25519_shared, pq_shared.as_ref());
+        let expected = confirmation_tag(&confirmation_secret, &self.salt, &self.pin);
         if !constant_time_eq(&expected, &finish.confirmation_tag) {
             return Err(Error::PairingFailed("PIN confirmation failed".into()));
         }
-        let keys = SessionKeys::derive(&shared, &self.salt, false)?;
+        let keys = match pq_shared {
+            Some(pq_shared) => {
+                SessionKeys::derive_hybrid(&x25519_shared, &pq_shared, &self.salt, false)?
+            }
+            None => SessionKeys::derive(&x25519_shared, &self.salt, false)?,
+        };
         let fingerprint = fingerprint(&finish.sender_pubkey);
         Ok((
             keys,
@@ -311,10 +371,18 @@ pub struct SenderPairing {
     identity: DeviceIdentity,
     sender_eph_secret: EphemeralSecret,
     sender_eph_pub: [u8; 32],
+    security_mode: SecurityMode,
 }
 
 impl SenderPairing {
     pub fn new(identity: DeviceIdentity) -> (Self, SenderStart) {
+        Self::new_with_mode(identity, SecurityMode::Encrypted)
+    }
+
+    pub fn new_with_mode(
+        identity: DeviceIdentity,
+        security_mode: SecurityMode,
+    ) -> (Self, SenderStart) {
         let sender_eph_secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
         let sender_eph_pub = X25519PublicKey::from(&sender_eph_secret).to_bytes();
         (
@@ -322,8 +390,12 @@ impl SenderPairing {
                 identity,
                 sender_eph_secret,
                 sender_eph_pub,
+                security_mode,
             },
-            SenderStart { sender_eph_pub },
+            SenderStart {
+                sender_eph_pub,
+                security_mode,
+            },
         )
     }
 
@@ -340,37 +412,95 @@ impl SenderPairing {
                 "receiver hello is for a different sender".into(),
             ));
         }
-        let mut receiver_transcript = Vec::with_capacity(80);
+        let pq_encap_key = match (self.security_mode, hello.pq_encap_key.as_ref()) {
+            (SecurityMode::QuantumSafe, Some(key)) => Some(key),
+            (SecurityMode::QuantumSafe, None) => {
+                return Err(Error::PairingFailed(
+                    "missing ML-KEM encapsulation key".into(),
+                ));
+            }
+            (_, None) => None,
+            (_, Some(_)) => {
+                return Err(Error::PairingFailed(
+                    "unexpected ML-KEM encapsulation key".into(),
+                ));
+            }
+        };
+        let mut receiver_transcript =
+            Vec::with_capacity(80 + pq_encap_key.map_or(0, |key| key.len()));
         receiver_transcript.extend_from_slice(&self.sender_eph_pub);
         receiver_transcript.extend_from_slice(&hello.receiver_eph_pub);
         receiver_transcript.extend_from_slice(&hello.salt);
+        if let Some(key) = pq_encap_key {
+            receiver_transcript.extend_from_slice(key);
+        }
         DeviceIdentity::verify(
             expected_receiver_pubkey,
             &receiver_transcript,
             &hello.signature,
         )?;
         let receiver_public = X25519PublicKey::from(hello.receiver_eph_pub);
-        let shared = self
+        let x25519_shared = self
             .sender_eph_secret
             .diffie_hellman(&receiver_public)
             .to_bytes();
-        let mut sender_transcript = Vec::with_capacity(80);
+
+        let pq_result = if let Some(key) = pq_encap_key {
+            let encoded_key = Encoded::<EncapsulationKey<MlKem768Params>>::try_from(key.as_slice())
+                .map_err(|_| {
+                    Error::PairingFailed("invalid ML-KEM encapsulation key length".into())
+                })?;
+            let encapsulation_key = EncapsulationKey::<MlKem768Params>::from_bytes(&encoded_key);
+            let (ciphertext, shared) = encapsulation_key
+                .encapsulate(&mut rand::rngs::OsRng)
+                .map_err(|_| Error::PairingFailed("ML-KEM encapsulation failed".into()))?;
+            let ciphertext = ciphertext.as_slice().to_vec();
+            let shared: [u8; 32] = shared
+                .as_slice()
+                .try_into()
+                .expect("ML-KEM shared key is 32 bytes");
+            Some((ciphertext, shared))
+        } else {
+            None
+        };
+        let pq_ciphertext = pq_result.as_ref().map(|(ciphertext, _)| ciphertext.clone());
+        let mut sender_transcript =
+            Vec::with_capacity(80 + pq_ciphertext.as_ref().map_or(0, |ct| ct.len()));
         sender_transcript.extend_from_slice(&hello.receiver_eph_pub);
         sender_transcript.extend_from_slice(&self.sender_eph_pub);
         sender_transcript.extend_from_slice(&hello.salt);
+        if let Some(ciphertext) = &pq_ciphertext {
+            sender_transcript.extend_from_slice(ciphertext);
+        }
+        let confirmation_secret =
+            combined_secret(&x25519_shared, pq_result.as_ref().map(|(_, shared)| shared));
         let finish = SenderFinish {
             signature: self.identity.sign(&sender_transcript),
-            confirmation_tag: confirmation_tag(&shared, &hello.salt, pin),
+            confirmation_tag: confirmation_tag(&confirmation_secret, &hello.salt, pin),
+            pq_ciphertext,
             sender_pubkey: self.identity.public_key_bytes(),
             sender_id: sender_id.into(),
             sender_name: sender_name.into(),
         };
-        let keys = SessionKeys::derive(&shared, &hello.salt, true)?;
+        let keys = match pq_result {
+            Some((_, pq_shared)) => {
+                SessionKeys::derive_hybrid(&x25519_shared, &pq_shared, &hello.salt, true)?
+            }
+            None => SessionKeys::derive(&x25519_shared, &hello.salt, true)?,
+        };
         Ok((finish, keys))
     }
 }
 
-fn confirmation_tag(shared: &[u8; 32], salt: &[u8; 16], pin: &PinCode) -> [u8; 32] {
+fn combined_secret(x25519_shared: &[u8; 32], pq_shared: Option<&[u8; 32]>) -> Vec<u8> {
+    let mut secret = x25519_shared.to_vec();
+    if let Some(pq_shared) = pq_shared {
+        secret.extend_from_slice(pq_shared);
+    }
+    secret
+}
+
+fn confirmation_tag(shared: &[u8], salt: &[u8; 16], pin: &PinCode) -> [u8; 32] {
     let hkdf = Hkdf::<Sha256>::new(Some(salt), shared);
     let mut info = Vec::with_capacity(pin.as_str().len() + 15);
     info.extend_from_slice(pin.as_str().as_bytes());
@@ -462,6 +592,85 @@ mod tests {
             paired.pubkey,
             DeviceIdentity::from_bytes([2; 32]).public_key_bytes()
         );
+    }
+
+    #[test]
+    fn quantum_safe_pairing_derives_matching_directional_keys() {
+        let receiver_identity = DeviceIdentity::from_bytes([1; 32]);
+        let sender_identity = DeviceIdentity::from_bytes([2; 32]);
+        let receiver_pubkey = receiver_identity.public_key_bytes();
+        let (sender, start) =
+            SenderPairing::new_with_mode(sender_identity, SecurityMode::QuantumSafe);
+        assert_eq!(start.security_mode, SecurityMode::QuantumSafe);
+        let (receiver, hello) =
+            ReceiverPairing::respond(&start, receiver_identity, PinCode::parse("123456").unwrap())
+                .unwrap();
+        assert!(hello.pq_encap_key.is_some());
+        let (finish, sender_keys) = sender
+            .finish(
+                &hello,
+                &receiver_pubkey,
+                &PinCode::parse("123456").unwrap(),
+                "sender-1",
+                "Sender",
+            )
+            .unwrap();
+        assert!(finish.pq_ciphertext.is_some());
+        let (receiver_keys, _) = receiver.finish(finish).unwrap();
+        assert_eq!(receiver_keys.tx_key, sender_keys.rx_key);
+        assert_eq!(receiver_keys.rx_key, sender_keys.tx_key);
+    }
+
+    #[test]
+    fn tampered_quantum_safe_ciphertext_fails() {
+        let receiver_identity = DeviceIdentity::from_bytes([1; 32]);
+        let sender_identity = DeviceIdentity::from_bytes([2; 32]);
+        let receiver_pubkey = receiver_identity.public_key_bytes();
+        let (sender, start) =
+            SenderPairing::new_with_mode(sender_identity, SecurityMode::QuantumSafe);
+        let (receiver, hello) =
+            ReceiverPairing::respond(&start, receiver_identity, PinCode::parse("123456").unwrap())
+                .unwrap();
+        let (mut finish, _) = sender
+            .finish(
+                &hello,
+                &receiver_pubkey,
+                &PinCode::parse("123456").unwrap(),
+                "sender-1",
+                "Sender",
+            )
+            .unwrap();
+        finish.pq_ciphertext.as_mut().unwrap()[0] ^= 1;
+        assert!(matches!(
+            receiver.finish(finish),
+            Err(Error::PairingFailed(_))
+        ));
+    }
+
+    #[test]
+    fn unencrypted_pairing_derives_matching_directional_keys() {
+        let receiver_identity = DeviceIdentity::from_bytes([1; 32]);
+        let sender_identity = DeviceIdentity::from_bytes([2; 32]);
+        let receiver_pubkey = receiver_identity.public_key_bytes();
+        let (sender, start) =
+            SenderPairing::new_with_mode(sender_identity, SecurityMode::Unencrypted);
+        let (receiver, hello) =
+            ReceiverPairing::respond(&start, receiver_identity, PinCode::parse("123456").unwrap())
+                .unwrap();
+        assert!(hello.pq_encap_key.is_none());
+        let (finish, sender_keys) = sender
+            .finish(
+                &hello,
+                &receiver_pubkey,
+                &PinCode::parse("123456").unwrap(),
+                "sender-1",
+                "Sender",
+            )
+            .unwrap();
+        assert!(finish.pq_ciphertext.is_none());
+        let (receiver_keys, _) = receiver.finish(finish).unwrap();
+        assert_eq!(receiver_keys.tx_key, sender_keys.rx_key);
+        assert_eq!(receiver_keys.rx_key, sender_keys.tx_key);
     }
 
     #[test]

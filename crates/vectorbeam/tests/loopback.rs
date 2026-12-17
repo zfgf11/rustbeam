@@ -59,6 +59,7 @@ fn full_vectorbeam_loopback_session() {
         virtual_display: true,
         audio_enabled: true,
         audio_codec: AudioCodec::Opus,
+        security_mode: SecurityMode::Encrypted,
     };
     let request_wire = ControlFrame::encode(&request).unwrap();
     let receiver_request = ControlFrame::decode(&request_wire).unwrap();
@@ -144,5 +145,199 @@ fn full_vectorbeam_loopback_session() {
     assert_eq!(frame.frame_id, 7);
     assert_eq!(frame.timestamp_us, 1_234_567);
     assert!(frame.keyframe);
+    assert_eq!(frame.data, payload);
+}
+
+#[test]
+fn loopback_unencrypted_mode() {
+    let receiver_identity = DeviceIdentity::generate();
+    let receiver_pin = PinCode::generate();
+    let pairing_uri = PairingUri {
+        version: PROTOCOL_VERSION,
+        host: "127.0.0.1".into(),
+        port: 4242,
+        receiver_id: "receiver-unencrypted".into(),
+        pin: receiver_pin.clone(),
+        pubkey: receiver_identity.public_key_bytes(),
+    };
+    let sender_view = PairingUri::parse(&pairing_uri.encode()).unwrap();
+
+    let sender_identity = DeviceIdentity::generate();
+    let (sender_pairing, sender_start) =
+        SenderPairing::new_with_mode(sender_identity, SecurityMode::Unencrypted);
+    let (receiver_pairing, receiver_hello) =
+        ReceiverPairing::respond(&sender_start, receiver_identity, receiver_pin.clone()).unwrap();
+    assert!(receiver_hello.pq_encap_key.is_none());
+
+    let (sender_finish, sender_keys) = sender_pairing
+        .finish(
+            &receiver_hello,
+            &sender_view.pubkey,
+            &sender_view.pin,
+            "sender-unencrypted",
+            "Unencrypted Sender",
+        )
+        .unwrap();
+    assert!(sender_finish.pq_ciphertext.is_none());
+    let (receiver_keys, _) = receiver_pairing.finish(sender_finish).unwrap();
+
+    let request = ControlMessage::DisplayConfigRequest {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        dpi_scale: 1.0,
+        codec: VideoCodec::H264,
+        chroma: ChromaSubsampling::Yuv420,
+        hdr: false,
+        virtual_display: true,
+        audio_enabled: false,
+        audio_codec: AudioCodec::Opus,
+        security_mode: SecurityMode::Unencrypted,
+    };
+    let request_wire = ControlFrame::encode(&request).unwrap();
+    assert_eq!(ControlFrame::decode(&request_wire).unwrap(), request);
+
+    let payload: Vec<u8> = (0..300)
+        .map(|index| ((index * 29 + 7) % 256) as u8)
+        .collect();
+    let sender_cipher = sender_keys.tx_cipher(SecurityMode::Unencrypted);
+    assert!(sender_cipher.is_none());
+    let receiver_cipher = receiver_keys.rx_cipher(SecurityMode::Unencrypted);
+    assert!(receiver_cipher.is_none());
+
+    let packetizer = FramePacketizer::new(64, true);
+    let packets = packetizer
+        .packetize(
+            stream_id::VIDEO,
+            11,
+            2_345_678,
+            true,
+            &payload,
+            sender_cipher.as_ref(),
+        )
+        .unwrap();
+    assert!(packets
+        .iter()
+        .all(|packet| packet.header.flags & flags::ENCRYPTED == 0));
+
+    let dropped_shard_index = 2;
+    let mut wire_packets: Vec<Vec<u8>> = packets
+        .iter()
+        .filter(|packet| {
+            !(packet.header.flags & flags::FEC_PARITY == 0
+                && packet.header.shard_index == dropped_shard_index)
+        })
+        .map(MediaPacket::to_bytes)
+        .collect();
+    wire_packets.shuffle(&mut rand::thread_rng());
+
+    let mut reassembler = FrameReassembler::new();
+    let mut completed = None;
+    for wire_packet in wire_packets {
+        let packet = MediaPacket::from_bytes(&wire_packet).unwrap();
+        completed = reassembler
+            .push_packet(packet, receiver_cipher.as_ref())
+            .unwrap()
+            .or(completed);
+    }
+
+    let frame = completed.expect("FEC should recover the one missing unencrypted shard");
+    assert_eq!(frame.data, payload);
+}
+
+#[test]
+fn loopback_quantum_safe_mode() {
+    let receiver_identity = DeviceIdentity::generate();
+    let receiver_pin = PinCode::generate();
+    let pairing_uri = PairingUri {
+        version: PROTOCOL_VERSION,
+        host: "127.0.0.1".into(),
+        port: 4242,
+        receiver_id: "receiver-quantum-safe".into(),
+        pin: receiver_pin.clone(),
+        pubkey: receiver_identity.public_key_bytes(),
+    };
+    let sender_view = PairingUri::parse(&pairing_uri.encode()).unwrap();
+
+    let sender_identity = DeviceIdentity::generate();
+    let (sender_pairing, sender_start) =
+        SenderPairing::new_with_mode(sender_identity, SecurityMode::QuantumSafe);
+    let (receiver_pairing, receiver_hello) =
+        ReceiverPairing::respond(&sender_start, receiver_identity, receiver_pin.clone()).unwrap();
+    assert!(receiver_hello.pq_encap_key.is_some());
+
+    let (sender_finish, sender_keys) = sender_pairing
+        .finish(
+            &receiver_hello,
+            &sender_view.pubkey,
+            &sender_view.pin,
+            "sender-quantum-safe",
+            "Quantum-Safe Sender",
+        )
+        .unwrap();
+    assert!(sender_finish.pq_ciphertext.is_some());
+    let (receiver_keys, _) = receiver_pairing.finish(sender_finish).unwrap();
+
+    let request = ControlMessage::DisplayConfigRequest {
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        dpi_scale: 1.0,
+        codec: VideoCodec::Av1,
+        chroma: ChromaSubsampling::Yuv444,
+        hdr: true,
+        virtual_display: true,
+        audio_enabled: true,
+        audio_codec: AudioCodec::Opus,
+        security_mode: SecurityMode::QuantumSafe,
+    };
+    let request_wire = ControlFrame::encode(&request).unwrap();
+    assert_eq!(ControlFrame::decode(&request_wire).unwrap(), request);
+
+    let payload: Vec<u8> = (0..300)
+        .map(|index| ((index * 43 + 19) % 256) as u8)
+        .collect();
+    let sender_cipher = sender_keys.tx_cipher(SecurityMode::QuantumSafe);
+    let receiver_cipher = receiver_keys.rx_cipher(SecurityMode::QuantumSafe);
+    assert!(sender_cipher.is_some());
+    assert!(receiver_cipher.is_some());
+
+    let packetizer = FramePacketizer::new(64, true);
+    let packets = packetizer
+        .packetize(
+            stream_id::VIDEO,
+            17,
+            3_456_789,
+            true,
+            &payload,
+            sender_cipher.as_ref(),
+        )
+        .unwrap();
+    assert!(packets
+        .iter()
+        .all(|packet| packet.header.flags & flags::ENCRYPTED != 0));
+
+    let dropped_shard_index = 2;
+    let mut wire_packets: Vec<Vec<u8>> = packets
+        .iter()
+        .filter(|packet| {
+            !(packet.header.flags & flags::FEC_PARITY == 0
+                && packet.header.shard_index == dropped_shard_index)
+        })
+        .map(MediaPacket::to_bytes)
+        .collect();
+    wire_packets.shuffle(&mut rand::thread_rng());
+
+    let mut reassembler = FrameReassembler::new();
+    let mut completed = None;
+    for wire_packet in wire_packets {
+        let packet = MediaPacket::from_bytes(&wire_packet).unwrap();
+        completed = reassembler
+            .push_packet(packet, receiver_cipher.as_ref())
+            .unwrap()
+            .or(completed);
+    }
+
+    let frame = completed.expect("FEC should recover the one missing quantum-safe shard");
     assert_eq!(frame.data, payload);
 }

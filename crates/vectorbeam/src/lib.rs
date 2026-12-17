@@ -17,7 +17,7 @@ pub mod media;
 pub mod pairing;
 
 pub use control::{ControlFrame, ControlMessage, InputEventKind, CONTROL_MAGIC};
-pub use crypto::{PacketCipher, SessionKeys};
+pub use crypto::{PacketCipher, SecurityMode, SessionKeys};
 pub use discovery::{
     AudioCodec, ChromaSubsampling, DeviceInfo, DeviceRole, DisplayCapabilities, VideoCodec,
     MDNS_SERVICE_TYPE,

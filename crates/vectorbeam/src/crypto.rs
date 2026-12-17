@@ -5,6 +5,15 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+/// Selects whether media packets are encrypted and which key exchange protects the session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SecurityMode {
+    Unencrypted,
+    #[default]
+    Encrypted,
+    QuantumSafe,
+}
+
 /// Directional keys derived from a shared session secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionKeys {
@@ -33,6 +42,50 @@ impl SessionKeys {
             (responder_tx, initiator_tx)
         };
         Ok(Self { tx_key, rx_key })
+    }
+
+    /// Derive directional keys from X25519 and post-quantum shared secrets using HKDF-SHA256.
+    pub fn derive_hybrid(
+        x25519_shared: &[u8; 32],
+        pq_shared: &[u8; 32],
+        salt: &[u8],
+        is_initiator: bool,
+    ) -> crate::error::Result<Self> {
+        let ikm = [x25519_shared.as_slice(), pq_shared.as_slice()].concat();
+        let hkdf = Hkdf::<Sha256>::new(Some(salt), &ikm);
+        let mut initiator_tx = [0u8; 32];
+        let mut responder_tx = [0u8; 32];
+        hkdf.expand(b"vectorbeam-v1-pq-init-tx", &mut initiator_tx)
+            .map_err(|e| crate::error::Error::Crypto(e.to_string()))?;
+        hkdf.expand(b"vectorbeam-v1-pq-resp-tx", &mut responder_tx)
+            .map_err(|e| crate::error::Error::Crypto(e.to_string()))?;
+
+        let (tx_key, rx_key) = if is_initiator {
+            (initiator_tx, responder_tx)
+        } else {
+            (responder_tx, initiator_tx)
+        };
+        Ok(Self { tx_key, rx_key })
+    }
+
+    /// Return the transmit cipher for encrypted modes, or `None` when unencrypted.
+    pub fn tx_cipher(&self, mode: SecurityMode) -> Option<PacketCipher> {
+        match mode {
+            SecurityMode::Unencrypted => None,
+            SecurityMode::Encrypted | SecurityMode::QuantumSafe => {
+                Some(PacketCipher::new(&self.tx_key))
+            }
+        }
+    }
+
+    /// Return the receive cipher for encrypted modes, or `None` when unencrypted.
+    pub fn rx_cipher(&self, mode: SecurityMode) -> Option<PacketCipher> {
+        match mode {
+            SecurityMode::Unencrypted => None,
+            SecurityMode::Encrypted | SecurityMode::QuantumSafe => {
+                Some(PacketCipher::new(&self.rx_key))
+            }
+        }
     }
 }
 
@@ -109,7 +162,7 @@ impl PacketCipher {
 
 #[cfg(test)]
 mod tests {
-    use super::{PacketCipher, SessionKeys};
+    use super::{PacketCipher, SecurityMode, SessionKeys};
 
     #[test]
     fn directional_keys_match_between_peers() {
@@ -120,6 +173,34 @@ mod tests {
 
         assert_eq!(initiator.tx_key, responder.rx_key);
         assert_eq!(initiator.rx_key, responder.tx_key);
+    }
+
+    #[test]
+    fn hybrid_directional_keys_match_between_peers() {
+        let x25519_shared = [0x42; 32];
+        let pq_shared = [0x24; 32];
+        let salt = b"hybrid session salt";
+        let initiator = SessionKeys::derive_hybrid(&x25519_shared, &pq_shared, salt, true).unwrap();
+        let responder =
+            SessionKeys::derive_hybrid(&x25519_shared, &pq_shared, salt, false).unwrap();
+
+        assert_eq!(initiator.tx_key, responder.rx_key);
+        assert_eq!(initiator.rx_key, responder.tx_key);
+    }
+
+    #[test]
+    fn ciphers_match_security_modes() {
+        let keys = SessionKeys {
+            tx_key: [0x11; 32],
+            rx_key: [0x22; 32],
+        };
+
+        for mode in [SecurityMode::Encrypted, SecurityMode::QuantumSafe] {
+            assert!(keys.tx_cipher(mode).is_some());
+            assert!(keys.rx_cipher(mode).is_some());
+        }
+        assert!(keys.tx_cipher(SecurityMode::Unencrypted).is_none());
+        assert!(keys.rx_cipher(SecurityMode::Unencrypted).is_none());
     }
 
     #[test]

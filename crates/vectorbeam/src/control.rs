@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::SecurityMode;
 use crate::discovery::{AudioCodec, ChromaSubsampling, DisplayCapabilities, VideoCodec};
 
 /// The two-byte prefix used by every control frame.
@@ -47,6 +48,7 @@ pub enum ControlMessage {
         virtual_display: bool,
         audio_enabled: bool,
         audio_codec: AudioCodec,
+        security_mode: SecurityMode,
     },
     DisplayConfigAck {
         accepted: bool,
@@ -156,7 +158,7 @@ fn invalid_frame() -> crate::error::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlFrame, ControlMessage, CONTROL_MAGIC};
+    use super::{ControlFrame, ControlMessage, SecurityMode, CONTROL_MAGIC};
 
     fn sample_message() -> ControlMessage {
         ControlMessage::Ping {
@@ -171,6 +173,25 @@ mod tests {
         let frame = ControlFrame::encode(&message).unwrap();
         assert_eq!(&frame[..2], &CONTROL_MAGIC);
         assert_eq!(frame[2], 1);
+        assert_eq!(ControlFrame::decode(&frame).unwrap(), message);
+    }
+
+    #[test]
+    fn display_config_security_mode_round_trip() {
+        let message = ControlMessage::DisplayConfigRequest {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            dpi_scale: 1.0,
+            codec: crate::discovery::VideoCodec::H264,
+            chroma: crate::discovery::ChromaSubsampling::Yuv420,
+            hdr: false,
+            virtual_display: true,
+            audio_enabled: false,
+            audio_codec: crate::discovery::AudioCodec::Opus,
+            security_mode: SecurityMode::QuantumSafe,
+        };
+        let frame = ControlFrame::encode(&message).unwrap();
         assert_eq!(ControlFrame::decode(&frame).unwrap(), message);
     }
 
