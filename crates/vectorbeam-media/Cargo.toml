@@ -12,3 +12,6 @@ thiserror = "2"
 
 [features]
 opus = []
+
+[dev-dependencies]
+proptest = "1"

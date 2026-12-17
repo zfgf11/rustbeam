@@ -22,3 +22,6 @@ rand = "0.8"
 base64 = "0.22"
 ml-kem = "0.2"
 reed-solomon-erasure = "6"
+
+[dev-dependencies]
+proptest = "1"

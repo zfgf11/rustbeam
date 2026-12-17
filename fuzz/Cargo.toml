@@ -1,0 +1,37 @@
+[package]
+name = "vectorbeam-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vectorbeam = { path = "../crates/vectorbeam" }
+vectorbeam-media = { path = "../crates/vectorbeam-media" }
+
+[[bin]]
+name = "fuzz_control_decode"
+path = "fuzz_targets/fuzz_control_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_media_reassembler"
+path = "fuzz_targets/fuzz_media_reassembler.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_pairing_uri"
+path = "fuzz_targets/fuzz_pairing_uri.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_audio_decode"
+path = "fuzz_targets/fuzz_audio_decode.rs"
+test = false
+doc = false

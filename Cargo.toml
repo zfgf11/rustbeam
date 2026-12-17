@@ -5,6 +5,7 @@ members = [
     "crates/vectorbeam-media",
     "crates/vectorbeam-net",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
