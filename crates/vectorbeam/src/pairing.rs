@@ -166,6 +166,7 @@ fn percent_decode(value: &str) -> Result<String> {
 }
 
 /// A persistent Ed25519 device identity.
+#[derive(Clone)]
 pub struct DeviceIdentity {
     signing_key: SigningKey,
 }
