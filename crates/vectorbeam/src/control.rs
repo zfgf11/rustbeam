@@ -7,6 +7,8 @@ use crate::discovery::{AudioCodec, ChromaSubsampling, DisplayCapabilities, Video
 pub const CONTROL_MAGIC: [u8; 2] = *b"VB";
 const CONTROL_VERSION: u8 = 1;
 const HEADER_LEN: usize = 8;
+/// Maximum permitted serialized payload length for a single control frame.
+pub const MAX_CONTROL_PAYLOAD_LEN: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
@@ -121,6 +123,9 @@ pub struct ControlFrame;
 impl ControlFrame {
     pub fn encode(message: &ControlMessage) -> crate::error::Result<Vec<u8>> {
         let payload = postcard::to_allocvec(message)?;
+        if payload.len() > MAX_CONTROL_PAYLOAD_LEN {
+            return Err(invalid_frame());
+        }
         let payload_len = u32::try_from(payload.len()).map_err(|_| invalid_frame())?;
         let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
         frame.extend_from_slice(&CONTROL_MAGIC);
@@ -140,12 +145,13 @@ impl ControlFrame {
         }
 
         let payload_len = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-        if frame.len() - HEADER_LEN != payload_len {
+        if payload_len > MAX_CONTROL_PAYLOAD_LEN || frame.len() - HEADER_LEN != payload_len {
             return Err(invalid_frame());
         }
 
-        let message: ControlMessage = postcard::from_bytes(&frame[HEADER_LEN..])?;
-        if frame[3] != kind(&message) {
+        let (message, rest): (ControlMessage, &[u8]) =
+            postcard::take_from_bytes(&frame[HEADER_LEN..])?;
+        if !rest.is_empty() || frame[3] != kind(&message) {
             return Err(invalid_frame());
         }
         Ok(message)
@@ -249,5 +255,28 @@ mod tests {
         let mut frame = ControlFrame::encode(&sample_message()).unwrap();
         frame.pop();
         assert!(ControlFrame::decode(&frame).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_and_trailing_byte_frames() {
+        let oversized = ControlMessage::Error {
+            code: 500,
+            message: "x".repeat(super::MAX_CONTROL_PAYLOAD_LEN + 1),
+        };
+        assert!(ControlFrame::encode(&oversized).is_err());
+
+        let mut raw_oversized = vec![0u8; super::HEADER_LEN + super::MAX_CONTROL_PAYLOAD_LEN + 1];
+        raw_oversized[..2].copy_from_slice(&CONTROL_MAGIC);
+        raw_oversized[2] = super::CONTROL_VERSION;
+        raw_oversized[3] = 10;
+        let len = (super::MAX_CONTROL_PAYLOAD_LEN as u32 + 1).to_be_bytes();
+        raw_oversized[4..8].copy_from_slice(&len);
+        assert!(ControlFrame::decode(&raw_oversized).is_err());
+
+        let mut with_trailing = ControlFrame::encode(&sample_message()).unwrap();
+        with_trailing.push(0xAA);
+        let new_len = (with_trailing.len() - super::HEADER_LEN) as u32;
+        with_trailing[4..8].copy_from_slice(&new_len.to_be_bytes());
+        assert!(ControlFrame::decode(&with_trailing).is_err());
     }
 }

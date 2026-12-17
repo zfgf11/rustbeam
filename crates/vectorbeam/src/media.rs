@@ -6,6 +6,10 @@ use crate::fec::{FecScheme, ReedSolomonFec, XorFec};
 
 pub const MEDIA_MAGIC: [u8; 2] = *b"VM";
 pub const DEFAULT_MAX_SHARD_PAYLOAD: usize = 1200;
+/// Maximum number of data shards permitted in a single media frame.
+pub const MAX_DATA_SHARDS: u16 = 4096;
+/// Maximum number of parity shards permitted in a single media frame.
+pub const MAX_PARITY_SHARDS: u16 = 256;
 
 pub mod flags {
     pub const KEYFRAME: u8 = 0x01;
@@ -95,20 +99,11 @@ impl MediaPacket {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let header = MediaPacketHeader::from_bytes(bytes)?;
+        validate_header(&header)?;
         let payload = &bytes[MediaPacketHeader::HEADER_LEN..];
         if payload.len() != header.payload_len as usize {
             return Err(Error::InvalidPacket(
                 "media payload length does not match header".into(),
-            ));
-        }
-        if header.flags & flags::FEC_PARITY == 0 && header.shard_index >= header.data_shards {
-            return Err(Error::InvalidPacket(
-                "data shard index is out of range".into(),
-            ));
-        }
-        if header.flags & flags::FEC_PARITY != 0 && header.shard_index < header.data_shards {
-            return Err(Error::InvalidPacket(
-                "parity shard index overlaps data shards".into(),
             ));
         }
         Ok(Self {
@@ -156,12 +151,14 @@ impl FramePacketizer {
         } else {
             data.chunks(shard_size).collect()
         };
-        if chunks.len() > u16::MAX as usize {
+        if chunks.len() > MAX_DATA_SHARDS as usize {
             return Err(Error::InvalidPacket("frame has too many shards".into()));
         }
         let data_count = chunks.len() as u16;
         let parity_count = self.parity_shards;
-        if data_count as usize + parity_count as usize > u16::MAX as usize + 1 {
+        if parity_count > MAX_PARITY_SHARDS
+            || data_count as usize + parity_count as usize > u16::MAX as usize + 1
+        {
             return Err(Error::InvalidPacket(
                 "frame has too many total shards".into(),
             ));
@@ -227,6 +224,9 @@ impl FramePacketizer {
                 let payload_len = u16::try_from(parity_payload.len()).map_err(|_| {
                     Error::InvalidPacket("FEC parity payload exceeds protocol limit".into())
                 })?;
+                let shard_index = data_count
+                    .checked_add(index as u16)
+                    .ok_or_else(|| Error::InvalidPacket("parity shard index overflow".into()))?;
                 let parity_header = MediaPacketHeader {
                     magic: MEDIA_MAGIC,
                     flags: (if keyframe { flags::KEYFRAME } else { 0 })
@@ -240,7 +240,7 @@ impl FramePacketizer {
                     stream_id,
                     frame_id,
                     timestamp_us,
-                    shard_index: data_count + index as u16,
+                    shard_index,
                     data_shards: data_count,
                     parity_shards: parity_count,
                     payload_len,
@@ -305,6 +305,11 @@ impl FrameReassembler {
     ) -> Result<Option<ReassembledFrame>> {
         validate_packet(&packet)?;
         let header = packet.header;
+        if cipher.is_some() && header.flags & flags::ENCRYPTED == 0 {
+            return Err(Error::Crypto(
+                "unencrypted media packet rejected in encrypted session".into(),
+            ));
+        }
         let key = (header.stream_id, header.frame_id);
         if self.completed.contains(&key) {
             return Ok(None);
@@ -576,20 +581,21 @@ impl Default for FrameReassembler {
     }
 }
 
-fn validate_packet(packet: &MediaPacket) -> Result<()> {
-    let header = packet.header;
+fn validate_header(header: &MediaPacketHeader) -> Result<()> {
     if header.magic != MEDIA_MAGIC {
         return Err(Error::InvalidMagic);
     }
-    if packet.payload.len() != header.payload_len as usize {
+    if header.data_shards == 0 || header.data_shards > MAX_DATA_SHARDS {
         return Err(Error::InvalidPacket(
-            "media payload length does not match header".into(),
+            "media packet data shard count is out of bounds".into(),
         ));
     }
-    if header.data_shards == 0
-        || header.shard_index as usize
-            >= header.data_shards as usize + header.parity_shards as usize
-    {
+    if header.parity_shards > MAX_PARITY_SHARDS {
+        return Err(Error::InvalidPacket(
+            "media packet parity shard count is out of bounds".into(),
+        ));
+    }
+    if header.shard_index as usize >= header.data_shards as usize + header.parity_shards as usize {
         return Err(Error::InvalidPacket(
             "media shard index is out of range".into(),
         ));
@@ -608,6 +614,16 @@ fn validate_packet(packet: &MediaPacket) -> Result<()> {
     Ok(())
 }
 
+fn validate_packet(packet: &MediaPacket) -> Result<()> {
+    validate_header(&packet.header)?;
+    if packet.payload.len() != packet.header.payload_len as usize {
+        return Err(Error::InvalidPacket(
+            "media payload length does not match header".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn decode_data_shard(packet: &MediaPacket, cipher: Option<&PacketCipher>) -> Result<Vec<u8>> {
     if packet.header.flags & flags::ENCRYPTED != 0 {
         let cipher = cipher
@@ -620,6 +636,10 @@ fn decode_data_shard(packet: &MediaPacket, cipher: Option<&PacketCipher>) -> Res
             &packet.header.to_bytes(),
             &packet.payload,
         )
+    } else if cipher.is_some() {
+        Err(Error::Crypto(
+            "unencrypted media packet rejected in encrypted session".into(),
+        ))
     } else {
         Ok(packet.payload.clone())
     }
@@ -785,5 +805,83 @@ mod tests {
             .push_packet(packets[2].clone(), None)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn rejects_unencrypted_packet_in_encrypted_session() {
+        let cipher = PacketCipher::new(&[0x33; 32]);
+        let packet = MediaPacket {
+            header: MediaPacketHeader {
+                magic: MEDIA_MAGIC,
+                flags: flags::KEYFRAME | flags::END_OF_FRAME,
+                stream_id: stream_id::VIDEO,
+                frame_id: 99,
+                timestamp_us: 1000,
+                shard_index: 0,
+                data_shards: 1,
+                parity_shards: 0,
+                payload_len: 5,
+            },
+            payload: b"hello".to_vec(),
+        };
+        let mut reassembler = FrameReassembler::new();
+        assert!(matches!(
+            reassembler.push_packet(packet, Some(&cipher)),
+            Err(Error::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_shard_counts_and_parity_index() {
+        let too_many_data = MediaPacket {
+            header: MediaPacketHeader {
+                magic: MEDIA_MAGIC,
+                flags: 0,
+                stream_id: stream_id::VIDEO,
+                frame_id: 1,
+                timestamp_us: 1,
+                shard_index: 0,
+                data_shards: MAX_DATA_SHARDS + 1,
+                parity_shards: 0,
+                payload_len: 1,
+            },
+            payload: vec![1],
+        };
+        assert!(MediaPacket::from_bytes(&too_many_data.to_bytes()).is_err());
+        let mut reassembler = FrameReassembler::new();
+        assert!(reassembler.push_packet(too_many_data, None).is_err());
+
+        let too_many_parity = MediaPacket {
+            header: MediaPacketHeader {
+                magic: MEDIA_MAGIC,
+                flags: 0,
+                stream_id: stream_id::VIDEO,
+                frame_id: 2,
+                timestamp_us: 2,
+                shard_index: 0,
+                data_shards: 1,
+                parity_shards: MAX_PARITY_SHARDS + 1,
+                payload_len: 1,
+            },
+            payload: vec![1],
+        };
+        assert!(MediaPacket::from_bytes(&too_many_parity.to_bytes()).is_err());
+        assert!(reassembler.push_packet(too_many_parity, None).is_err());
+
+        let bad_parity_index = MediaPacket {
+            header: MediaPacketHeader {
+                magic: MEDIA_MAGIC,
+                flags: flags::FEC_PARITY,
+                stream_id: stream_id::VIDEO,
+                frame_id: 3,
+                timestamp_us: 3,
+                shard_index: 5,
+                data_shards: 2,
+                parity_shards: 1,
+                payload_len: 1,
+            },
+            payload: vec![1],
+        };
+        assert!(MediaPacket::from_bytes(&bad_parity_index.to_bytes()).is_err());
     }
 }

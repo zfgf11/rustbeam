@@ -14,6 +14,8 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinCode(String);
 
+const MAX_PAIRING_URI_LEN: usize = 4096;
+
 impl PinCode {
     /// Generate a uniformly distributed six-digit PIN.
     pub fn generate() -> Self {
@@ -61,6 +63,11 @@ impl PairingUri {
     }
 
     pub fn parse(uri: &str) -> Result<Self> {
+        if uri.len() > MAX_PAIRING_URI_LEN {
+            return Err(Error::InvalidUri(
+                "pairing URI exceeds maximum length".into(),
+            ));
+        }
         let query = uri
             .strip_prefix("vb://pair?")
             .ok_or_else(|| Error::InvalidUri("expected vb://pair URI".into()))?;
@@ -274,7 +281,8 @@ impl ReceiverPairing {
             .as_ref()
             .map(|ek| ek.as_bytes().as_slice().to_vec());
         let mut transcript =
-            Vec::with_capacity(80 + pq_encap_key.as_ref().map_or(0, |key| key.len()));
+            Vec::with_capacity(81 + pq_encap_key.as_ref().map_or(0, |key| key.len()));
+        transcript.push(security_mode_tag(start.security_mode));
         transcript.extend_from_slice(&start.sender_eph_pub);
         transcript.extend_from_slice(&receiver_eph_pub);
         transcript.extend_from_slice(&salt);
@@ -304,7 +312,8 @@ impl ReceiverPairing {
 
     pub fn finish(self, finish: SenderFinish) -> Result<(SessionKeys, PairedDevice)> {
         let mut transcript =
-            Vec::with_capacity(80 + finish.pq_ciphertext.as_ref().map_or(0, |ct| ct.len()));
+            Vec::with_capacity(81 + finish.pq_ciphertext.as_ref().map_or(0, |ct| ct.len()));
+        transcript.push(security_mode_tag(self.security_mode));
         transcript.extend_from_slice(&self.receiver_eph_pub);
         transcript.extend_from_slice(&self.sender_eph_pub);
         transcript.extend_from_slice(&self.salt);
@@ -317,6 +326,9 @@ impl ReceiverPairing {
             .receiver_eph_secret
             .diffie_hellman(&sender_public)
             .to_bytes();
+        if constant_time_eq(&x25519_shared, &[0u8; 32]) {
+            return Err(Error::PairingFailed("invalid X25519 public key".into()));
+        }
 
         let pq_shared = match (
             self.security_mode,
@@ -344,7 +356,12 @@ impl ReceiverPairing {
         };
 
         let confirmation_secret = combined_secret(&x25519_shared, pq_shared.as_ref());
-        let expected = confirmation_tag(&confirmation_secret, &self.salt, &self.pin);
+        let expected = confirmation_tag(
+            &confirmation_secret,
+            &self.salt,
+            &self.pin,
+            self.security_mode,
+        );
         if !constant_time_eq(&expected, &finish.confirmation_tag) {
             return Err(Error::PairingFailed("PIN confirmation failed".into()));
         }
@@ -428,7 +445,8 @@ impl SenderPairing {
             }
         };
         let mut receiver_transcript =
-            Vec::with_capacity(80 + pq_encap_key.map_or(0, |key| key.len()));
+            Vec::with_capacity(81 + pq_encap_key.map_or(0, |key| key.len()));
+        receiver_transcript.push(security_mode_tag(self.security_mode));
         receiver_transcript.extend_from_slice(&self.sender_eph_pub);
         receiver_transcript.extend_from_slice(&hello.receiver_eph_pub);
         receiver_transcript.extend_from_slice(&hello.salt);
@@ -445,6 +463,9 @@ impl SenderPairing {
             .sender_eph_secret
             .diffie_hellman(&receiver_public)
             .to_bytes();
+        if constant_time_eq(&x25519_shared, &[0u8; 32]) {
+            return Err(Error::PairingFailed("invalid X25519 public key".into()));
+        }
 
         let pq_result = if let Some(key) = pq_encap_key {
             let encoded_key = Encoded::<EncapsulationKey<MlKem768Params>>::try_from(key.as_slice())
@@ -466,7 +487,8 @@ impl SenderPairing {
         };
         let pq_ciphertext = pq_result.as_ref().map(|(ciphertext, _)| ciphertext.clone());
         let mut sender_transcript =
-            Vec::with_capacity(80 + pq_ciphertext.as_ref().map_or(0, |ct| ct.len()));
+            Vec::with_capacity(81 + pq_ciphertext.as_ref().map_or(0, |ct| ct.len()));
+        sender_transcript.push(security_mode_tag(self.security_mode));
         sender_transcript.extend_from_slice(&hello.receiver_eph_pub);
         sender_transcript.extend_from_slice(&self.sender_eph_pub);
         sender_transcript.extend_from_slice(&hello.salt);
@@ -477,7 +499,12 @@ impl SenderPairing {
             combined_secret(&x25519_shared, pq_result.as_ref().map(|(_, shared)| shared));
         let finish = SenderFinish {
             signature: self.identity.sign(&sender_transcript),
-            confirmation_tag: confirmation_tag(&confirmation_secret, &hello.salt, pin),
+            confirmation_tag: confirmation_tag(
+                &confirmation_secret,
+                &hello.salt,
+                pin,
+                self.security_mode,
+            ),
             pq_ciphertext,
             sender_pubkey: self.identity.public_key_bytes(),
             sender_id: sender_id.into(),
@@ -501,9 +528,18 @@ fn combined_secret(x25519_shared: &[u8; 32], pq_shared: Option<&[u8; 32]>) -> Ve
     secret
 }
 
-fn confirmation_tag(shared: &[u8], salt: &[u8; 16], pin: &PinCode) -> [u8; 32] {
+fn security_mode_tag(mode: SecurityMode) -> u8 {
+    match mode {
+        SecurityMode::Unencrypted => 0,
+        SecurityMode::Encrypted => 1,
+        SecurityMode::QuantumSafe => 2,
+    }
+}
+
+fn confirmation_tag(shared: &[u8], salt: &[u8; 16], pin: &PinCode, mode: SecurityMode) -> [u8; 32] {
     let hkdf = Hkdf::<Sha256>::new(Some(salt), shared);
     let mut info = Vec::with_capacity(pin.as_str().len() + 15);
+    info.push(security_mode_tag(mode));
     info.extend_from_slice(pin.as_str().as_bytes());
     info.extend_from_slice(b"sender-confirm");
     let mut tag = [0u8; 32];
@@ -684,6 +720,71 @@ mod tests {
         assert!(matches!(
             exchange("123456", [9; 32]),
             Err(Error::PairingFailed(_))
+        ));
+    }
+
+    #[test]
+    fn security_mode_downgrade_is_rejected() {
+        let receiver_identity = DeviceIdentity::from_bytes([1; 32]);
+        let sender_identity = DeviceIdentity::from_bytes([2; 32]);
+        let receiver_pubkey = receiver_identity.public_key_bytes();
+        let (sender, mut start) =
+            SenderPairing::new_with_mode(sender_identity, SecurityMode::Encrypted);
+        // Simulate MITM tampering with PairRequest.security_mode from Encrypted -> Unencrypted.
+        start.security_mode = SecurityMode::Unencrypted;
+        let (_receiver, hello) =
+            ReceiverPairing::respond(&start, receiver_identity, PinCode::parse("123456").unwrap())
+                .unwrap();
+        assert!(matches!(
+            sender.finish(
+                &hello,
+                &receiver_pubkey,
+                &PinCode::parse("123456").unwrap(),
+                "sender-1",
+                "Sender",
+            ),
+            Err(Error::PairingFailed(_))
+        ));
+    }
+
+    #[test]
+    fn low_order_x25519_key_and_oversized_uri_are_rejected() {
+        let receiver_identity = DeviceIdentity::from_bytes([1; 32]);
+        let sender_identity = DeviceIdentity::from_bytes([2; 32]);
+        let receiver_pubkey = receiver_identity.public_key_bytes();
+        let (sender, start) = SenderPairing::new(sender_identity);
+        let salt = [0x11u8; 16];
+        let zero_eph = [0u8; 32];
+        let mut transcript = Vec::with_capacity(81);
+        transcript.push(security_mode_tag(start.security_mode));
+        transcript.extend_from_slice(&start.sender_eph_pub);
+        transcript.extend_from_slice(&zero_eph);
+        transcript.extend_from_slice(&salt);
+        let hello = ReceiverHello {
+            sender_eph_pub: start.sender_eph_pub,
+            receiver_eph_pub: zero_eph,
+            salt,
+            pq_encap_key: None,
+            signature: receiver_identity.sign(&transcript),
+        };
+        assert!(matches!(
+            sender.finish(
+                &hello,
+                &receiver_pubkey,
+                &PinCode::parse("123456").unwrap(),
+                "sender-1",
+                "Sender",
+            ),
+            Err(Error::PairingFailed(_))
+        ));
+
+        let long_uri = format!(
+            "vb://pair?v=1&h={}&p=4242&id=tv&pin=123456&pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "a".repeat(5000)
+        );
+        assert!(matches!(
+            PairingUri::parse(&long_uri),
+            Err(Error::InvalidUri(_))
         ));
     }
 }

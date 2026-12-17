@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -8,6 +11,10 @@ use tokio::task::JoinHandle;
 use crate::Result;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const PIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(30);
+const MAX_PIN_FAILURES: usize = 5;
+const MAX_TRACKED_IPS: usize = 1024;
 
 /// Lightweight HTTP + WebSocket server that streams H.264 Annex-B frames to any browser.
 pub struct WebShareServer {
@@ -35,16 +42,26 @@ impl WebShareServer {
         let (tx, _) = broadcast::channel::<Arc<Vec<u8>>>(256);
         let server_tx = tx.clone();
         let server_pin = pin.clone();
+        let rate_limiter = Arc::new(Mutex::new(PinRateLimiter::new()));
 
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((stream, peer_addr)) = listener.accept().await else {
                     break;
                 };
                 let conn_tx = server_tx.clone();
                 let conn_pin = server_pin.clone();
+                let conn_limiter = Arc::clone(&rate_limiter);
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, conn_tx, &conn_pin).await;
+                    let _ = handle_connection(
+                        stream,
+                        peer_addr.ip(),
+                        conn_tx,
+                        &conn_pin,
+                        &conn_limiter,
+                        HEADER_READ_TIMEOUT,
+                    )
+                    .await;
                 });
             }
         });
@@ -93,37 +110,77 @@ impl Drop for WebShareServer {
 
 async fn handle_connection(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     tx: broadcast::Sender<Arc<Vec<u8>>>,
     expected_pin: &str,
+    rate_limiter: &Mutex<PinRateLimiter>,
+    header_read_timeout: Duration,
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; 8192];
-    let mut total = 0;
-    loop {
-        if total == buf.len() {
-            return Ok(());
-        }
-        let n = stream.read(&mut buf[total..]).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        total += n;
-        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
+    let total =
+        match tokio::time::timeout(header_read_timeout, read_http_header(&mut stream, &mut buf))
+            .await
+        {
+            Ok(Ok(Some(total))) => total,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                let resp =
+                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp).await;
+                return Ok(());
+            }
+        };
 
     let request = String::from_utf8_lossy(&buf[..total]);
     let mut lines = request.lines();
     let request_line = lines.next().unwrap_or_default();
     let target = request_line.split_whitespace().nth(1).unwrap_or("/");
 
-    if let Some(query) = target.strip_prefix("/ws") {
-        let provided_pin = extract_query_param(query, "pin").unwrap_or_default();
-        if provided_pin != expected_pin {
-            let resp = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nInvalid PIN";
+    let ws_query = if target == "/ws" {
+        Some("")
+    } else {
+        target.strip_prefix("/ws?")
+    };
+
+    if let Some(query) = ws_query {
+        let now = Instant::now();
+        let is_limited = {
+            let mut limiter = rate_limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            limiter.is_limited(peer_ip, now)
+        };
+        if is_limited {
+            let resp = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 17\r\nConnection: close\r\n\r\nToo many attempts";
             stream.write_all(resp).await?;
             return Ok(());
         }
+
+        let provided_pin = extract_query_param(query, "pin").unwrap_or_default();
+        if !constant_time_eq(provided_pin.as_bytes(), expected_pin.as_bytes()) {
+            let limited = {
+                let mut limiter = rate_limiter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                limiter.record_failure(peer_ip, Instant::now())
+            };
+            let resp: &[u8] = if limited {
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 17\r\nConnection: close\r\n\r\nToo many attempts"
+            } else {
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nInvalid PIN"
+            };
+            stream.write_all(resp).await?;
+            return Ok(());
+        }
+
+        {
+            let mut limiter = rate_limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            limiter.record_success(peer_ip);
+        }
+
         let ws_key = lines
             .filter_map(|line| line.split_once(':'))
             .find(|(name, _)| name.trim().eq_ignore_ascii_case("Sec-WebSocket-Key"))
@@ -165,12 +222,106 @@ async fn handle_connection(
     Ok(())
 }
 
+async fn read_http_header(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+) -> std::io::Result<Option<usize>> {
+    let mut total = 0;
+    loop {
+        if total == buf.len() {
+            return Ok(None);
+        }
+        let n = stream.read(&mut buf[total..]).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        total += n;
+        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(Some(total));
+        }
+    }
+}
+
 fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    let qs = query.strip_prefix('?')?;
-    qs.split('&').find_map(|pair| {
+    if query.is_empty() {
+        return None;
+    }
+    query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         (k == key).then_some(v)
     })
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let max_len = left.len().max(right.len());
+    let mut diff = left.len() ^ right.len();
+    for i in 0..max_len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
+struct PinRateLimiter {
+    failures: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl PinRateLimiter {
+    fn new() -> Self {
+        Self {
+            failures: HashMap::new(),
+        }
+    }
+
+    fn prune_expired(entries: &mut VecDeque<Instant>, now: Instant) {
+        while let Some(&front) = entries.front() {
+            if now.saturating_duration_since(front) >= PIN_RATE_LIMIT_WINDOW {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_limited(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let Some(entries) = self.failures.get_mut(&ip) else {
+            return false;
+        };
+        Self::prune_expired(entries, now);
+        if entries.is_empty() {
+            self.failures.remove(&ip);
+            return false;
+        }
+        entries.len() >= MAX_PIN_FAILURES
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if !self.failures.contains_key(&ip) && self.failures.len() >= MAX_TRACKED_IPS {
+            self.failures.retain(|_, entries| {
+                Self::prune_expired(entries, now);
+                !entries.is_empty()
+            });
+            if self.failures.len() >= MAX_TRACKED_IPS {
+                if let Some(evict_ip) = self
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, entries)| entries.back().copied())
+                    .map(|(&addr, _)| addr)
+                {
+                    self.failures.remove(&evict_ip);
+                }
+            }
+        }
+        let entries = self.failures.entry(ip).or_default();
+        Self::prune_expired(entries, now);
+        entries.push_back(now);
+        entries.len() > MAX_PIN_FAILURES
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.failures.remove(&ip);
+    }
 }
 
 async fn write_ws_binary(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
@@ -744,5 +895,88 @@ mod tests {
         assert_eq!(audio_frame[1], 17); // 9 header bytes + 8 payload bytes
         assert_eq!(audio_frame[2], 2); // audio type byte
         assert_eq!(&audio_frame[11..19], b"pcm12345");
+    }
+
+    #[test]
+    fn constant_time_eq_checks_length_and_contents() {
+        assert!(constant_time_eq(b"123456", b"123456"));
+        assert!(!constant_time_eq(b"123456", b"123457"));
+        assert!(!constant_time_eq(b"123456", b"12345"));
+        assert!(!constant_time_eq(b"", b"123456"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[tokio::test]
+    async fn rate_limits_pin_brute_force_after_five_failures() {
+        let server = WebShareServer::start("127.0.0.1", 0, "654321")
+            .await
+            .unwrap();
+        let addr = server.url().strip_prefix("http://").unwrap().to_string();
+
+        for attempt in 0..MAX_PIN_FAILURES {
+            let mut ws = TcpStream::connect(&addr).await.unwrap();
+            ws.write_all(
+                b"GET /ws?pin=000000 HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = vec![0u8; 256];
+            let n = ws.read(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp[..n]);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 403"),
+                "attempt {attempt} expected 403, got: {resp_str}"
+            );
+        }
+
+        // 6th attempt within 30s must return 429 even with the correct PIN.
+        let mut blocked = TcpStream::connect(&addr).await.unwrap();
+        blocked
+            .write_all(
+                b"GET /ws?pin=654321 HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = vec![0u8; 256];
+        let n = blocked.read(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "expected 429, got: {resp_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slowloris_header_read_times_out() {
+        assert_eq!(HEADER_READ_TIMEOUT, Duration::from_secs(5));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _) = broadcast::channel::<Arc<Vec<u8>>>(8);
+        let rate_limiter = Arc::new(Mutex::new(PinRateLimiter::new()));
+
+        let server_task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let _ = handle_connection(
+                stream,
+                peer.ip(),
+                tx,
+                "123456",
+                &rate_limiter,
+                Duration::from_millis(50),
+            )
+            .await;
+        });
+
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+
+        let mut resp = Vec::new();
+        slow.read_to_end(&mut resp).await.unwrap();
+        server_task.await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 408 Request Timeout"),
+            "expected 408, got: {resp_str}"
+        );
     }
 }
