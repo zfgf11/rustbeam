@@ -1,5 +1,5 @@
 [package]
-name = "vectorbeam-fuzz"
+name = "rustbeam-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-vectorbeam = { path = "../crates/vectorbeam" }
-vectorbeam-media = { path = "../crates/vectorbeam-media" }
+rustbeam = { path = "../crates/rustbeam" }
+rustbeam-media = { path = "../crates/rustbeam-media" }
 
 [[bin]]
 name = "fuzz_control_decode"

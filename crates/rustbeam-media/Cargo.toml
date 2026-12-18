@@ -1,0 +1,18 @@
+[package]
+name = "rustbeam-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Synthetic media capture and codec adapters for RustBeam."
+readme = "README.md"
+
+[dependencies]
+rustbeam = { version = "0.1.2", path = "../rustbeam" }
+thiserror = "2"
+
+[features]
+opus = []
+
+[dev-dependencies]
+proptest = "1"

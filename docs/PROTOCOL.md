@@ -1,8 +1,8 @@
-# VectorBeam v1 Protocol Specification
+# RustBeam v1 Protocol Specification
 
 ## 1. Overview and design goals
 
-VectorBeam v1 is a peer-to-peer wireless display protocol intended to make a
+RustBeam v1 is a peer-to-peer network & wireless display protocol intended to make a
 phone, tablet, or computer act as a second display without requiring a browser.
 Its design goals are:
 
@@ -25,7 +25,7 @@ connection setup beyond those formats.
 Receivers advertise the mDNS service type:
 
 ```text
-_vectorbeam._udp.local.
+_rustbeam._udp.local.
 ```
 
 The service's TXT records are UTF-8 key/value strings. `DeviceInfo` emits and

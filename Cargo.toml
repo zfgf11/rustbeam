@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/vectorbeam",
-    "crates/vectorbeam-media",
-    "crates/vectorbeam-net",
-    "crates/vectorbeam-ctrl",
+    "crates/rustbeam",
+    "crates/rustbeam-media",
+    "crates/rustbeam-net",
+    "crates/rustbeam-ctrl",
 ]
 exclude = ["fuzz"]
 
@@ -12,4 +12,4 @@ exclude = ["fuzz"]
 version = "0.1.2"
 edition = "2021"
 license = "MPL-2.0"
-repository = "https://github.com/zfgf11/vectorbeam"
+repository = "https://github.com/zfgf11/rustbeam"

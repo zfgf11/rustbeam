@@ -1,8 +1,8 @@
-# VectorBeam v1 Protocol Specification
+# RustBeam v1 Protocol Specification
 
 ## 1. Overview and Design Goals
 
-VectorBeam v1 (`PROTOCOL_VERSION = 1`) is a peer-to-peer wireless display and screen-casting protocol written in Rust. It is designed to turn a TV, projector, tablet, or computer into a low-latency second monitor without requiring a browser on the native receiver.
+RustBeam v1 (`PROTOCOL_VERSION = 1`) is a peer-to-peer wireless display and screen-casting protocol written in Rust. It is designed to turn a TV, projector, tablet, or computer into a low-latency second monitor without requiring a browser on the native receiver.
 
 Design goals:
 
@@ -19,7 +19,7 @@ Design goals:
 Receivers advertise the mDNS service type:
 
 ```text
-_vectorbeam._udp.local.
+_rustbeam._udp.local.
 ```
 
 `DeviceInfo` serializes and parses the following UTF-8 TXT key-value records. All 12 keys are required; duplicate keys, missing keys, or unparseable values are rejected.
