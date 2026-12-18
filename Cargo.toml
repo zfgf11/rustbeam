@@ -4,6 +4,7 @@ members = [
     "crates/vectorbeam",
     "crates/vectorbeam-media",
     "crates/vectorbeam-net",
+    "crates/vectorbeam-ctrl",
 ]
 exclude = ["fuzz"]
 
