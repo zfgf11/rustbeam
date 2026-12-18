@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="RustBeam Logo" width="128" />
+</p>
+
 # RustBeam
 
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-blue.svg)](LICENSE)
