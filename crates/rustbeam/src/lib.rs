@@ -16,6 +16,7 @@ pub mod error;
 pub mod fec;
 pub mod media;
 pub mod pairing;
+pub mod session;
 pub mod sync;
 
 pub use abr::{BitrateConfig, BitrateController, StreamTargets};
@@ -34,5 +35,9 @@ pub use media::{
 pub use pairing::{
     DeviceIdentity, PairedDevice, PairingUri, PinCode, ReceiverHello, ReceiverPairing,
     SenderFinish, SenderPairing, SenderStart,
+};
+pub use session::{
+    ClientStream, MultiClientMessage, SessionError, SessionSlot, SplitLayout, SplitSessionManager,
+    StreamId, StreamIdAllocator, DEFAULT_MAX_CLIENTS, MULTI_CLIENT_MAGIC, MULTI_CLIENT_VERSION,
 };
 pub use sync::ClockSync;
