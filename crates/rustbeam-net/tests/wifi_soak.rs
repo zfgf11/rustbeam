@@ -72,7 +72,13 @@ async fn quantum_safe_wifi_loss_and_reordering_soak_over_tcp_and_udp() {
                 receiver_udp.recv_from(&mut datagram),
             )
             .await
-            .expect("timed out waiting for UDP frames")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for UDP frames ({}/{} received)",
+                    received_frames.len(),
+                    FRAME_COUNT
+                )
+            })
             .unwrap()
             .0;
             let packet = MediaPacket::from_bytes(&datagram[..received]).unwrap();
@@ -127,6 +133,9 @@ async fn quantum_safe_wifi_loss_and_reordering_soak_over_tcp_and_udp() {
                 .await
                 .unwrap();
         }
+        // Pace frames slightly so tight loopback bursts do not overflow the kernel
+        // UDP receive buffer on slower CI runners.
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
     let received_frames = receiver_task.await.unwrap();

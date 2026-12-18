@@ -8,7 +8,7 @@ description = "Synthetic media capture and codec adapters for RustBeam."
 readme = "README.md"
 
 [dependencies]
-rustbeam = { version = "0.1.2", path = "../rustbeam" }
+rustbeam = { version = "0.1.3", path = "../rustbeam" }
 thiserror = "2"
 
 [features]

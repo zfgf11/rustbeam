@@ -8,8 +8,8 @@ description = "Async TCP/UDP transport and CLI test tools for RustBeam."
 readme = "README.md"
 
 [dependencies]
-rustbeam = { version = "0.1.2", path = "../rustbeam" }
-rustbeam-media = { version = "0.1.2", path = "../rustbeam-media" }
+rustbeam = { version = "0.1.3", path = "../rustbeam" }
+rustbeam-media = { version = "0.1.3", path = "../rustbeam-media" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
