@@ -180,8 +180,10 @@ pub struct DeviceIdentity {
 
 impl DeviceIdentity {
     pub fn generate() -> Self {
+        let mut secret = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
         Self {
-            signing_key: SigningKey::generate(&mut rand::rngs::OsRng),
+            signing_key: SigningKey::from_bytes(&secret),
         }
     }
 
@@ -266,7 +268,7 @@ impl ReceiverPairing {
         pin: PinCode,
     ) -> Result<(Self, ReceiverHello)> {
         let mut rng = rand::rngs::OsRng;
-        let receiver_eph_secret = EphemeralSecret::random_from_rng(rng);
+        let receiver_eph_secret = EphemeralSecret::random();
         let receiver_eph_pub = X25519PublicKey::from(&receiver_eph_secret).to_bytes();
         let mut salt = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rng, &mut salt);
@@ -401,7 +403,7 @@ impl SenderPairing {
         identity: DeviceIdentity,
         security_mode: SecurityMode,
     ) -> (Self, SenderStart) {
-        let sender_eph_secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let sender_eph_secret = EphemeralSecret::random();
         let sender_eph_pub = X25519PublicKey::from(&sender_eph_secret).to_bytes();
         (
             Self {
