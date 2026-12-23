@@ -20,6 +20,18 @@ impl Default for BitrateConfig {
     }
 }
 
+impl BitrateConfig {
+    /// A 120 fps preset with the same bitrate bounds as the default preset.
+    pub fn high_refresh_120fps() -> Self {
+        Self {
+            initial_kbps: 60_000,
+            target_fps: 120,
+            idle_fps: 10,
+            ..Self::default()
+        }
+    }
+}
+
 /// The current bitrate, frame-rate, and FEC targets for a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamTargets {
@@ -35,18 +47,41 @@ pub struct BitrateController {
     current_fps: u16,
     parity_shards: u16,
     static_frames: u16,
+    smoothed_rtt_us: Option<u32>,
+    smoothed_jitter_us: Option<u32>,
+    rtt_baseline_us: Option<u32>,
+    congestion_samples: u8,
+    jitter_congestion_samples: u8,
+    drop_cooldown: u8,
+    keyframe_pending: bool,
+    keyframe_cooldown: u16,
 }
 
 impl BitrateController {
     /// Creates a controller, clamping the initial bitrate to the configured range.
     pub fn new(config: BitrateConfig) -> Self {
-        let bitrate_kbps = config.initial_kbps.clamp(config.min_kbps, config.max_kbps);
+        // Normalize the bounds so malformed configuration cannot panic in clamp().
+        let min_kbps = config.min_kbps.min(config.max_kbps);
+        let max_kbps = config.min_kbps.max(config.max_kbps);
+        let bitrate_kbps = config.initial_kbps.clamp(min_kbps, max_kbps);
         Self {
-            config,
+            config: BitrateConfig {
+                min_kbps,
+                max_kbps,
+                ..config
+            },
             bitrate_kbps,
             current_fps: config.target_fps,
             parity_shards: 1,
             static_frames: 0,
+            smoothed_rtt_us: None,
+            smoothed_jitter_us: None,
+            rtt_baseline_us: None,
+            congestion_samples: 0,
+            jitter_congestion_samples: 0,
+            drop_cooldown: 0,
+            keyframe_pending: false,
+            keyframe_cooldown: 0,
         }
     }
 
@@ -55,13 +90,51 @@ impl BitrateController {
         &mut self,
         rtt_us: u32,
         loss_ppm: u32,
-        _jitter_us: u32,
+        jitter_us: u32,
     ) -> StreamTargets {
-        if loss_ppm > 10_000 || rtt_us > 50_000 {
+        self.drop_cooldown = self.drop_cooldown.saturating_sub(1);
+        self.keyframe_cooldown = self.keyframe_cooldown.saturating_sub(1);
+
+        let previous_rtt = self.smoothed_rtt_us;
+        let smoothed_rtt = ewma(previous_rtt, rtt_us);
+        let smoothed_jitter = ewma(self.smoothed_jitter_us, jitter_us);
+        self.smoothed_rtt_us = Some(smoothed_rtt);
+        self.smoothed_jitter_us = Some(smoothed_jitter);
+
+        let baseline = self.rtt_baseline_us.get_or_insert(smoothed_rtt);
+        let rtt_growth = smoothed_rtt.saturating_sub(*baseline);
+        let rtt_gradient = previous_rtt
+            .map(|previous| smoothed_rtt.saturating_sub(previous))
+            .unwrap_or(0);
+        let rtt_congestion = rtt_growth >= 8_000 && rtt_gradient >= 500
+            || (rtt_growth >= 4_000 && rtt_gradient >= 1_000);
+        if smoothed_jitter >= 12_000 && jitter_us >= 8_000 {
+            self.jitter_congestion_samples = self.jitter_congestion_samples.saturating_add(1);
+        } else {
+            self.jitter_congestion_samples = 0;
+        }
+        let delay_congestion = rtt_congestion || self.jitter_congestion_samples >= 3;
+
+        if delay_congestion {
+            self.congestion_samples = self.congestion_samples.saturating_add(1);
+        } else {
+            self.congestion_samples = 0;
+        }
+
+        let severe_loss = loss_ppm >= 50_000;
+        let loss_congestion = loss_ppm > 10_000;
+        let sustained_delay_congestion =
+            self.congestion_samples >= 3 || self.jitter_congestion_samples >= 3;
+        let should_back_off = loss_congestion || sustained_delay_congestion;
+
+        if should_back_off && self.drop_cooldown == 0 {
             self.bitrate_kbps =
                 ((u64::from(self.bitrate_kbps) * 75 / 100) as u32).max(self.config.min_kbps);
             self.parity_shards = if loss_ppm > 50_000 { 3 } else { 2 };
+            self.drop_cooldown = 8;
+            self.congestion_samples = 0;
         } else if loss_ppm == 0 && rtt_us <= 15_000 {
+            // Preserve the established additive ramp behavior on a clean sample.
             self.bitrate_kbps = self
                 .bitrate_kbps
                 .saturating_add(1_000)
@@ -69,7 +142,29 @@ impl BitrateController {
             self.parity_shards = self.parity_shards.saturating_sub(1).max(1);
         }
 
+        if severe_loss && self.keyframe_cooldown == 0 {
+            self.keyframe_pending = true;
+        }
+
+        // Let the baseline follow clean network conditions slowly, avoiding a
+        // transient RTT sample being mistaken for a permanent route change.
+        if !delay_congestion && loss_ppm <= 10_000 {
+            *baseline = ewma(Some(*baseline), smoothed_rtt);
+        }
+
         self.targets()
+    }
+
+    /// Returns true once after severe packet loss, with a 30-feedback rate limit.
+    /// Call after processing network feedback; the cooldown is measured in feedback samples.
+    pub fn should_request_keyframe(&mut self) -> bool {
+        if self.keyframe_pending && self.keyframe_cooldown == 0 {
+            self.keyframe_pending = false;
+            self.keyframe_cooldown = 30;
+            true
+        } else {
+            false
+        }
     }
 
     /// Scales FPS down after sustained inactivity and restores it immediately on activity.
@@ -94,6 +189,13 @@ impl BitrateController {
             fps: self.current_fps,
             parity_shards: self.parity_shards,
         }
+    }
+}
+
+fn ewma(previous: Option<u32>, sample: u32) -> u32 {
+    match previous {
+        Some(previous) => ((u64::from(previous) * 3 + u64::from(sample)) / 4) as u32,
+        None => sample,
     }
 }
 

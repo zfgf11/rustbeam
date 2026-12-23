@@ -27,6 +27,8 @@ pub enum AudioError {
     InvalidSampleCount(usize),
     #[error("invalid encoded audio payload: {0}")]
     InvalidPayload(&'static str),
+    #[error("audio codec failure: {0}")]
+    CodecFailure(&'static str),
 }
 
 /// Encodes interleaved 48 kHz stereo `f32` PCM samples (`[L, R, L, R, ...]`).
@@ -245,32 +247,320 @@ impl AudioDecoder for CompressedAudioCodec {
     }
 }
 
-/// Optional Opus codec wrapper enabled by the `opus` Cargo feature.
+/// Default Opus target bitrate in bits per second.
 #[cfg(feature = "opus")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub const OPUS_DEFAULT_BITRATE: u32 = 96_000;
+
+#[cfg(feature = "opus")]
+const OPUS_APPLICATION_AUDIO: std::ffi::c_int = 2049;
+#[cfg(feature = "opus")]
+const OPUS_SET_BITRATE_REQUEST: std::ffi::c_int = 4002;
+#[cfg(feature = "opus")]
+const OPUS_RESET_STATE: std::ffi::c_int = 4028;
+#[cfg(feature = "opus")]
+const OPUS_FRAME_SIZES: [usize; 2] = [480, 960];
+
+#[cfg(feature = "opus")]
+unsafe extern "C" {
+    fn opus_encoder_create(
+        sample_rate: std::ffi::c_int,
+        channels: std::ffi::c_int,
+        application: std::ffi::c_int,
+        error: *mut std::ffi::c_int,
+    ) -> *mut std::ffi::c_void;
+    fn opus_encode_float(
+        encoder: *mut std::ffi::c_void,
+        pcm: *const f32,
+        frame_size: std::ffi::c_int,
+        data: *mut u8,
+        max_data_bytes: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn opus_encoder_destroy(encoder: *mut std::ffi::c_void);
+    fn opus_encoder_ctl(
+        encoder: *mut std::ffi::c_void,
+        request: std::ffi::c_int,
+        ...
+    ) -> std::ffi::c_int;
+
+    fn opus_decoder_create(
+        sample_rate: std::ffi::c_int,
+        channels: std::ffi::c_int,
+        error: *mut std::ffi::c_int,
+    ) -> *mut std::ffi::c_void;
+    fn opus_decode_float(
+        decoder: *mut std::ffi::c_void,
+        data: *const u8,
+        len: std::ffi::c_int,
+        pcm: *mut f32,
+        frame_size: std::ffi::c_int,
+        decode_fec: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn opus_decoder_destroy(decoder: *mut std::ffi::c_void);
+}
+
+#[cfg(feature = "opus")]
+struct OpusEncoder(std::ptr::NonNull<std::ffi::c_void>);
+
+#[cfg(feature = "opus")]
+impl OpusEncoder {
+    fn create(bitrate: u32) -> Result<Self, AudioError> {
+        let mut error = 0;
+        // SAFETY: libopus accepts the fixed, valid 48 kHz stereo configuration.
+        let raw = unsafe {
+            opus_encoder_create(
+                SAMPLE_RATE as std::ffi::c_int,
+                CHANNELS as std::ffi::c_int,
+                OPUS_APPLICATION_AUDIO,
+                &mut error,
+            )
+        };
+        let ptr = std::ptr::NonNull::new(raw)
+            .ok_or(AudioError::CodecFailure("could not create Opus encoder"))?;
+        let encoder = Self(ptr);
+        // SAFETY: the encoder pointer is valid and the bitrate request takes an int argument.
+        let status = unsafe {
+            opus_encoder_ctl(
+                encoder.0.as_ptr(),
+                OPUS_SET_BITRATE_REQUEST,
+                bitrate as std::ffi::c_int,
+            )
+        };
+        if status != 0 {
+            return Err(AudioError::CodecFailure("could not set Opus bitrate"));
+        }
+        Ok(encoder)
+    }
+
+    fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>, AudioError> {
+        let frames = pcm.len() / CHANNELS;
+        let frame_size = std::ffi::c_int::try_from(frames)
+            .map_err(|_| AudioError::InvalidPayload("Opus frame size is too large"))?;
+        let mut clean_pcm = Vec::with_capacity(pcm.len());
+        clean_pcm.extend(pcm.iter().map(|sample| {
+            if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }));
+        let mut packet = vec![0_u8; 4_000];
+        // SAFETY: pointers reference initialized input/output buffers, frame_size
+        // is validated by the caller, and the encoder is owned by this wrapper.
+        let written = unsafe {
+            opus_encode_float(
+                self.0.as_ptr(),
+                clean_pcm.as_ptr(),
+                frame_size,
+                packet.as_mut_ptr(),
+                packet.len() as std::ffi::c_int,
+            )
+        };
+        if written < 0 {
+            return Err(AudioError::CodecFailure("Opus encoding failed"));
+        }
+        packet.truncate(written as usize);
+        Ok(packet)
+    }
+
+    fn reset(&mut self) {
+        // SAFETY: the pointer is a live encoder and reset takes no extra argument.
+        let _ = unsafe { opus_encoder_ctl(self.0.as_ptr(), OPUS_RESET_STATE) };
+    }
+}
+
+#[cfg(feature = "opus")]
+impl Drop for OpusEncoder {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper uniquely owns the encoder and drops it exactly once.
+        unsafe { opus_encoder_destroy(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(feature = "opus")]
+struct OpusDecoder(std::ptr::NonNull<std::ffi::c_void>);
+
+#[cfg(feature = "opus")]
+impl OpusDecoder {
+    fn create() -> Result<Self, AudioError> {
+        let mut error = 0;
+        // SAFETY: libopus accepts the fixed, valid 48 kHz stereo configuration.
+        let raw = unsafe {
+            opus_decoder_create(
+                SAMPLE_RATE as std::ffi::c_int,
+                CHANNELS as std::ffi::c_int,
+                &mut error,
+            )
+        };
+        std::ptr::NonNull::new(raw)
+            .map(Self)
+            .ok_or(AudioError::CodecFailure("could not create Opus decoder"))
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, AudioError> {
+        let packet_len = std::ffi::c_int::try_from(packet.len())
+            .map_err(|_| AudioError::InvalidPayload("Opus packet is too large"))?;
+        let mut pcm = vec![0.0_f32; OPUS_FRAME_SIZES[1] * CHANNELS];
+        // SAFETY: pointers reference valid buffers, frame_size is the maximum
+        // supported frame size, and the decoder is owned by this wrapper.
+        let frames = unsafe {
+            opus_decode_float(
+                self.0.as_ptr(),
+                packet.as_ptr(),
+                packet_len,
+                pcm.as_mut_ptr(),
+                OPUS_FRAME_SIZES[1] as std::ffi::c_int,
+                0,
+            )
+        };
+        if frames < 0 || frames as usize > OPUS_FRAME_SIZES[1] {
+            return Err(AudioError::InvalidPayload("Opus decoding failed"));
+        }
+        pcm.truncate(frames as usize * CHANNELS);
+        Ok(pcm)
+    }
+
+    fn reset(&mut self) {
+        // Decoding an empty packet with FEC disabled is not a reset; create/reset
+        // state through the decoder control request instead.
+        // SAFETY: Opus decoder reset request takes no extra argument.
+        let _ = unsafe { opus_decoder_ctl(self.0.as_ptr(), OPUS_RESET_STATE) };
+    }
+}
+
+#[cfg(feature = "opus")]
+unsafe extern "C" {
+    fn opus_decoder_ctl(
+        decoder: *mut std::ffi::c_void,
+        request: std::ffi::c_int,
+        ...
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(feature = "opus")]
+impl Drop for OpusDecoder {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper uniquely owns the decoder and drops it exactly once.
+        unsafe { opus_decoder_destroy(self.0.as_ptr()) };
+    }
+}
+
+/// Opus codec for 48 kHz stereo float PCM (10 ms or 20 ms frames).
+///
+/// This codec uses libopus with the audio application and a default bitrate of
+/// 96 kbps. Use [`OpusAudioCodec::with_bitrate`] or [`set_bitrate`](Self::set_bitrate)
+/// to configure the target bitrate. A single codec owns independent encoder and
+/// decoder state, so it can implement both public codec traits.
+#[cfg(feature = "opus")]
 pub struct OpusAudioCodec {
-    inner: CompressedAudioCodec,
+    encoder: Option<OpusEncoder>,
+    decoder: Option<OpusDecoder>,
 }
 
 #[cfg(feature = "opus")]
 impl OpusAudioCodec {
-    /// Create a new `OpusAudioCodec` instance.
+    /// Create a new codec at [`OPUS_DEFAULT_BITRATE`].
+    ///
+    /// If libopus cannot create its state, subsequent encode/decode calls return
+    /// an error rather than panicking.
     pub fn new() -> Self {
-        Self::default()
+        Self::create(OPUS_DEFAULT_BITRATE)
+    }
+
+    /// Create a codec using a custom bitrate, in bits per second.
+    pub fn with_bitrate(bitrate: u32) -> Result<Self, AudioError> {
+        if !(500..=512_000).contains(&bitrate) {
+            return Err(AudioError::InvalidPayload(
+                "Opus bitrate must be 500..=512000",
+            ));
+        }
+        let codec = Self::create(bitrate);
+        if codec.encoder.is_some() && codec.decoder.is_some() {
+            Ok(codec)
+        } else {
+            Err(AudioError::CodecFailure("could not initialize Opus codec"))
+        }
+    }
+
+    fn create(bitrate: u32) -> Self {
+        Self {
+            encoder: OpusEncoder::create(bitrate).ok(),
+            decoder: OpusDecoder::create().ok(),
+        }
+    }
+
+    /// Change the target encoder bitrate, in bits per second.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), AudioError> {
+        if !(500..=512_000).contains(&bitrate) {
+            return Err(AudioError::InvalidPayload(
+                "Opus bitrate must be 500..=512000",
+            ));
+        }
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or(AudioError::CodecFailure("Opus encoder is unavailable"))?;
+        // SAFETY: the encoder is valid and the bitrate request takes an int argument.
+        let status = unsafe {
+            opus_encoder_ctl(
+                encoder.0.as_ptr(),
+                OPUS_SET_BITRATE_REQUEST,
+                bitrate as std::ffi::c_int,
+            )
+        };
+        if status != 0 {
+            return Err(AudioError::CodecFailure("could not set Opus bitrate"));
+        }
+        Ok(())
+    }
+
+    /// Reset encoder and decoder history without changing the configured bitrate.
+    pub fn reset(&mut self) {
+        if let Some(encoder) = &mut self.encoder {
+            encoder.reset();
+        }
+        if let Some(decoder) = &mut self.decoder {
+            decoder.reset();
+        }
+    }
+}
+
+#[cfg(feature = "opus")]
+impl Default for OpusAudioCodec {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[cfg(feature = "opus")]
 impl AudioEncoder for OpusAudioCodec {
     fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>, AudioError> {
-        self.inner.encode(pcm)
+        validate_stereo_len(pcm.len())?;
+        if pcm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frames = pcm.len() / CHANNELS;
+        if !OPUS_FRAME_SIZES.contains(&frames) {
+            return Err(AudioError::InvalidPayload(
+                "Opus requires exactly 480 or 960 stereo frames",
+            ));
+        }
+        self.encoder
+            .as_mut()
+            .ok_or(AudioError::CodecFailure("Opus encoder is unavailable"))?
+            .encode(pcm)
     }
 }
 
 #[cfg(feature = "opus")]
 impl AudioDecoder for OpusAudioCodec {
     fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, AudioError> {
-        self.inner.decode(packet)
+        if packet.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.decoder
+            .as_mut()
+            .ok_or(AudioError::CodecFailure("Opus decoder is unavailable"))?
+            .decode(packet)
     }
 }
 
@@ -386,5 +676,102 @@ mod tests {
             codec.decode(&[1, 2, 3]),
             Err(AudioError::InvalidPayload(_))
         ));
+    }
+}
+
+#[cfg(all(test, feature = "opus"))]
+mod opus_tests {
+    use super::*;
+
+    fn correlation(a: &[f32], b: &[f32]) -> f64 {
+        let count = a.len() as f64;
+        let mean_a = a.iter().map(|&sample| f64::from(sample)).sum::<f64>() / count;
+        let mean_b = b.iter().map(|&sample| f64::from(sample)).sum::<f64>() / count;
+        let (mut covariance, mut variance_a, mut variance_b) = (0.0, 0.0, 0.0);
+        for (&sample_a, &sample_b) in a.iter().zip(b) {
+            let centered_a = f64::from(sample_a) - mean_a;
+            let centered_b = f64::from(sample_b) - mean_b;
+            covariance += centered_a * centered_b;
+            variance_a += centered_a * centered_a;
+            variance_b += centered_b * centered_b;
+        }
+        covariance / (variance_a.sqrt() * variance_b.sqrt())
+    }
+
+    #[test]
+    fn opus_440_hz_stereo_round_trip_compresses_with_low_error() {
+        let frames = 960;
+        let mut input = Vec::with_capacity(frames * CHANNELS);
+        for frame in 0..frames {
+            let time = frame as f32 / SAMPLE_RATE as f32;
+            let sample = 0.55 * (std::f32::consts::TAU * 440.0 * time).sin();
+            input.extend_from_slice(&[sample, sample]);
+        }
+
+        let mut codec = OpusAudioCodec::new();
+        let packet = codec.encode(&input).expect("Opus encoding");
+        let decoded = codec.decode(&packet).expect("Opus decoding");
+        assert_eq!(decoded.len(), input.len());
+        assert!(decoded.iter().all(|sample| sample.is_finite()));
+
+        let raw_pcm_bytes = input.len() * std::mem::size_of::<f32>();
+        let compression_ratio = raw_pcm_bytes as f64 / packet.len() as f64;
+        assert!(
+            packet.len() < raw_pcm_bytes,
+            "Opus packet ({} bytes) should be smaller than raw PCM ({} bytes)",
+            packet.len(),
+            raw_pcm_bytes
+        );
+
+        // Opus has algorithmic lookahead, so compare the round-trip after
+        // compensating for its codec delay (up to 10 ms for this frame size).
+        let mut best_alignment: Option<(f64, &[f32], &[f32])> = None;
+        for frame_offset in -480_i32..=480 {
+            let (aligned_input, aligned_decoded) = if frame_offset >= 0 {
+                let offset = frame_offset as usize * CHANNELS;
+                (&input[..input.len() - offset], &decoded[offset..])
+            } else {
+                let offset = (-frame_offset) as usize * CHANNELS;
+                (&input[offset..], &decoded[..decoded.len() - offset])
+            };
+            let candidate = correlation(aligned_input, aligned_decoded);
+            if best_alignment
+                .as_ref()
+                .is_none_or(|(best, _, _)| candidate > *best)
+            {
+                best_alignment = Some((candidate, aligned_input, aligned_decoded));
+            }
+        }
+        let (correlation, aligned_input, aligned_decoded) =
+            best_alignment.expect("at least one overlapping alignment");
+        let rms_error = aligned_input
+            .iter()
+            .zip(aligned_decoded)
+            .map(|(&original, &reconstructed)| {
+                let error = f64::from(original - reconstructed);
+                error * error
+            })
+            .sum::<f64>()
+            / aligned_input.len() as f64;
+        let rms_error = rms_error.sqrt();
+        assert!(correlation > 0.98, "correlation too low: {correlation}");
+        assert!(rms_error < 0.1, "RMS error too high: {rms_error}");
+        assert!(
+            compression_ratio > 4.0,
+            "compression ratio too low: {compression_ratio}"
+        );
+        println!("Opus compression ratio: {compression_ratio:.2}x");
+
+        codec.reset();
+        let short_frame: Vec<f32> = (0..480)
+            .flat_map(|frame| {
+                let time = frame as f32 / SAMPLE_RATE as f32;
+                let sample = 0.55 * (std::f32::consts::TAU * 440.0 * time).sin();
+                [sample, sample]
+            })
+            .collect();
+        let short_packet = codec.encode(&short_frame).expect("10 ms Opus encoding");
+        let short_decoded = codec.decode(&short_packet).expect("10 ms Opus decoding");
+        assert_eq!(short_decoded.len(), short_frame.len());
     }
 }
