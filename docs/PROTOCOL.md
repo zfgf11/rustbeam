@@ -123,6 +123,11 @@ it expands `vectorbeam-v1-init-tx` and `vectorbeam-v1-resp-tx`; for a hybrid
 session, it expands `vectorbeam-v1-pq-init-tx` and
 `vectorbeam-v1-pq-resp-tx`.
 
+> **Wire-compatibility note:** The literal `vectorbeam-v1-*` HKDF `info` labels,
+> the `vb://pair` URI scheme, and the `VB` / `VM` / `VBOP` / `VBAD` magic bytes
+> are intentionally preserved from the original protocol draft so all v1 clients
+> remain wire-compatible.
+
 `SessionKeys` contains separate 32-byte transmit and receive keys. The
 sender/initiator uses the initiator expansion as `tx_key` and the responder
 expansion as `rx_key`; the receiver/responder uses the reverse assignment.
@@ -168,6 +173,7 @@ The kind byte is assigned as follows:
 | 12 | `NetworkFeedback` |
 | 13 | `InputEvent` |
 | 14 | `Error` |
+| 15 | `AudioControl` |
 
 `DisplayConfigRequest` carries width, height, FPS, DPI scale, `VideoCodec`,
 `ChromaSubsampling`, HDR, `virtual_display`, audio-enabled, `AudioCodec`, and
@@ -178,6 +184,20 @@ with the negotiated mode of the pairing session. `DisplayConfigAck` carries
 acceptance, negotiated width/height/FPS, and an optional reason. Other message
 field layouts are the public Rust enum variants in `control.rs`; all payloads
 use `postcard` serialization, not JSON.
+
+For backwards-compatible audio codec negotiation without changing the `postcard`
+schema:
+
+- Senders set `DisplayConfigRequest.audio_codec` to `AudioCodec::Opus` when
+  Opus-capable, otherwise `AudioCodec::Pcm`.
+- Opus-capable receivers include the semicolon-separated token `audio=opus` in
+  `DisplayConfigAck.reason` when `accepted` is `true` and `AudioCodec::Opus`
+  was requested.
+- When `reason` is `None` or lacks `audio=opus`, senders fall back to `VBAD`
+  (ADPCM) or raw PCM instead of sending `VBOP`.
+
+Current RustBeam Cast apps default to TCP control port `4242` (or the port from
+`vb://pair`) and UDP media port `4243`.
 
 ## 5. Media transport
 
@@ -270,3 +290,16 @@ one missing data shard cannot be recovered by this XOR scheme. Reassembled
 frames expose stream ID, frame ID, timestamp, keyframe status, and concatenated
 plaintext frame data. The reassembler retains at most eight incomplete frames;
 evicting an incomplete frame sets a consumable `needs_keyframe` indication.
+
+### 5.4 Audio payload framing (`stream_id = 1`)
+
+After reassembly and decryption, each audio frame payload uses a 4-byte ASCII
+magic prefix (or untagged raw PCM as fallback):
+
+| Prefix | Codec | Format |
+| --- | --- | --- |
+| `VBOP` | Opus | Single Opus packet for 48 kHz stereo float audio (`480` frames / 10 ms or `960` frames / 20 ms). Arbitrary capture chunks are re-framed to 960 frames. Sent only after negotiating `audio=opus`. |
+| `VBAD` | IMA-ADPCM (`CompressedAudioCodec`) | Compressed 48 kHz stereo payload used when `audio=opus` is not negotiated. |
+| *(none)* | Raw PCM | Interleaved 48 kHz stereo `f32` little-endian samples. |
+
+Receivers built without Opus support drop `VBOP` frames instead of crashing.
